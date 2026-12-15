@@ -267,17 +267,15 @@ def calculate_checkin_reward(
         "信赖": 3,
         "挚友": 4,
     }.get(affection_level(affection)["name"], 0)
-    affection_coins = (
-        math.floor(
-            (base_coins + streak_coins)
-            * level_steps
-            * settings.affection_bonus_step_percent
-            / 100
-        )
+    # 等级只决定百分比；对基础与连签金币之和一次取整，不叠加固定等级奖金。
+    level_percent = (
+        level_steps * settings.affection_bonus_step_percent
         if settings.affection_bonus_enabled
         else 0
     )
-    coins_reward = base_coins + streak_coins + affection_coins
+    subtotal = base_coins + streak_coins
+    affection_coins = subtotal * level_percent // 100
+    coins_reward = subtotal + affection_coins
     affection_reward = round(base_affection + streak_affection, 2)
     if boost_active:
         affection_reward = round(affection_reward * BOOST_MULTIPLIER, 2)

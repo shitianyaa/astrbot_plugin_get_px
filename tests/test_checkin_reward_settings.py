@@ -610,3 +610,17 @@ async def test_invalid_new_policy_rolls_back_provisional_rows_and_presence():
             assert conn.execute(
                 "SELECT COUNT(*) FROM checkin_group_presence WHERE user_id='invalid'"
             ).fetchone()[0] == 0
+
+
+@pytest.mark.parametrize(("base", "percent", "extra"), [
+    (50, 5, 6), (90, 5, 10), (81, 7, 12), (100, 0, 0),
+])
+def test_level_percent_scales_with_subtotal_not_a_flat_amount(base, percent, extra):
+    result = calculate_checkin_reward(
+        user_id="u", date_key="2026-01-07", base_coins=base, base_affection=0.5,
+        streak_days=7, affection=30, boost_active=False,
+        reward_settings=CheckinRewardSettings(affection_bonus_step_percent=percent),
+    )
+    assert result.streak_coin_bonus == 10
+    assert result.affection_coin_bonus == extra
+    assert result.coins_reward == base + 10 + extra

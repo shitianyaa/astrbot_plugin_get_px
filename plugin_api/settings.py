@@ -22,6 +22,7 @@ except ImportError:
 SCHEMA_PATH = Path(__file__).resolve().parents[1] / "_conf_schema.json"
 LOG_PREFIX = "[GetPx]"
 PROVIDER_SPECIAL = "select_provider"
+CHECKIN_SECTIONS = ("affection", "streak", "card", "greeting")
 # 全局安全规则与会话安全分组由 SessionSafetyService 独占读写；
 # 通用设置页只展示跳转入口，禁止通过通用接口写入，避免覆盖安全列表引用。
 SAFETY_KEYS = frozenset(
@@ -48,13 +49,63 @@ def load_schema() -> dict[str, Any]:
 
 
 def _visible_groups(schema: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    return {
+    groups = {
         name: group
         for name, group in schema.items()
         if group.get("type") == "object"
         and not group.get("invisible")
         and isinstance(group.get("items"), dict)
     }
+    # 管理中心保留六组扁平 API；宿主表单使用嵌套 Schema。忽略同名迁移占位。
+    basic = groups["checkin_basic"]
+    fields = {}
+    for key, spec in basic["items"].items():
+        if spec.get("invisible"):
+            continue
+        if key in CHECKIN_SECTIONS:
+            fields.update(spec["items"])
+        else:
+            fields[key] = spec
+    groups["checkin_basic"] = {**basic, "items": fields}
+    return groups
+
+
+def migrate_checkin_sections(config: Any) -> None:
+    """宿主已补齐子组；在同一次保存中转移旧值并复位隐藏字段。"""
+    if config is None:
+        return
+    basic = config.get("checkin_basic")
+    if not isinstance(basic, dict) or not any(k in basic for k in CHECKIN_SECTIONS):
+        return
+    specs = load_schema()["checkin_basic"]["items"]
+    changes = {}
+    for section in CHECKIN_SECTIONS:
+        current = basic.get(section, {})
+        for key, spec in specs[section]["items"].items():
+            # 隐藏字段默认值固定为迁移前的默认值，非默认旧值才需要转移。
+            legacy_default = specs[key]["default"]
+            if key not in basic or basic[key] == legacy_default:
+                continue
+            if current.get(key, spec["default"]) == spec["default"]:
+                changes.setdefault(section, dict(current))[key] = basic[key]
+            changes[key] = deepcopy(legacy_default)
+    if changes:
+        _persist_settings(config, {"checkin_basic": changes})
+        logger.info(f"{LOG_PREFIX} 签到配置分组迁移完成")
+
+
+def _section_patch(config: Any, schema: dict, values: dict) -> dict:
+    """将管理中心的部分字段映射回子组，保留同组未编辑值。"""
+    basic = config.get("checkin_basic") or {}
+    specs = schema["checkin_basic"]["items"]
+    patch = dict(values)
+    for section in CHECKIN_SECTIONS:
+        keys = specs[section]["items"].keys() & values.keys()
+        if keys:
+            patch[section] = dict(basic.get(section, {}))
+            for key in keys:
+                patch[section][key] = patch.pop(key)
+    return patch
 
 
 def _provider_choices(plugin: Any) -> tuple[list[dict[str, str]], str]:
@@ -248,14 +299,14 @@ def save_settings(plugin: Any, patch: Any) -> dict[str, dict[str, Any]]:
                 key, value, spec, allowed_extra
             )
 
-    coin_patch = validated.get("checkin_basic", {})
+    basic_patch = validated.get("checkin_basic", {})
     coin_bound_keys = {"checkin_coin_min", "checkin_coin_max"}
-    if coin_bound_keys.intersection(coin_patch):
+    if coin_bound_keys.intersection(basic_patch):
         coin_specs = groups["checkin_basic"]["items"]
         effective: dict[str, int] = {}
         for key in ("checkin_coin_min", "checkin_coin_max"):
             spec = coin_specs[key]
-            value = coin_patch.get(
+            value = basic_patch.get(
                 key, plugin._cfg_get(key, spec.get("default"))
             )
             effective[key] = _validate_value(key, value, spec)
@@ -265,6 +316,19 @@ def save_settings(plugin: Any, patch: Any) -> dict[str, dict[str, Any]]:
     if config is None or not hasattr(config, "save_config"):
         raise RuntimeError("配置保存服务不可用")
 
+    storage_patch = dict(validated)
+    if basic_patch:
+        storage_patch["checkin_basic"] = _section_patch(config, schema, basic_patch)
+    _persist_settings(config, storage_patch)
+    logger.info(
+        f"{LOG_PREFIX} 管理页设置已保存: "
+        f"groups={','.join(sorted(validated)) or 'none'} "
+        f"fields={sum(len(values) for values in validated.values())}"
+    )
+    return validated
+
+
+def _persist_settings(config: Any, validated: dict[str, dict[str, Any]]) -> None:
     # Keep the original nested container objects; partial edits must not disturb
     # policy service references or other unrelated grouped settings.
     originals: dict[
@@ -310,11 +374,7 @@ def save_settings(plugin: Any, patch: Any) -> dict[str, dict[str, Any]]:
                 if present:
                     if isinstance(original_value, list) and isinstance(old_value, list):
                         original_value[:] = old_value
-                    elif isinstance(original_value, dict) and isinstance(
-                        old_value, dict
-                    ):
-                        original_value.clear()
-                        original_value.update(old_value)
+                    # 子组采用整块替换，原字典未修改；恢复它以保留内部列表引用。
                     group[key] = original_value
                 else:
                     group.pop(key, None)
@@ -363,12 +423,6 @@ def save_settings(plugin: Any, patch: Any) -> dict[str, dict[str, Any]]:
                     backup.unlink()
             except OSError:
                 logger.warning(f"{LOG_PREFIX} 旧版配置回滚备份清理失败: cleanup=deferred")
-    logger.info(
-        f"{LOG_PREFIX} 管理页设置已保存: "
-        f"groups={','.join(sorted(validated)) or 'none'} "
-        f"fields={sum(len(values) for values in validated.values())}"
-    )
-    return validated
 
 
 def _legacy_config_backup(

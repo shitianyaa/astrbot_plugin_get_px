@@ -61,6 +61,7 @@ from .pixiv.index import ImageIndexStore
 from .pixiv.lolicon import LoliconClient
 from .pixiv.network import NetworkRouting, PROXY_ALL
 from .plugin_api import PluginWebApi
+from .plugin_api.settings import CHECKIN_SECTIONS, migrate_checkin_sections
 
 # ──────────────────────────────────────────────────────────────────────
 # 常量
@@ -135,6 +136,7 @@ class GetPxPlugin(
         data_dir = StarTools.get_data_dir(PLUGIN_NAME)
         self.data_dir = Path(data_dir)
         self.downloader.temp_dir = self.data_dir / "temp"
+        migrate_checkin_sections(getattr(self, "config", None))
         self._cleanup_retired_transport_config()
         self._init_client()
         # SQLite DDL/迁移是同步操作，放入线程池避免阻塞事件循环
@@ -265,15 +267,17 @@ class GetPxPlugin(
     async def _web_checkin_import(self):
         return await self._web_api().checkin_import()
 
-    @filter.on_plugin_loaded()
-    async def on_plugin_loaded(self, metadata) -> None:
-        """插件按字母序加载，本插件早于万象画卷初始化；待其加载完成后再补一次共存提示。"""
-        if getattr(metadata, "name", "") != "astrbot_plugin_omnidraw":
-            return
-        bridge = getattr(self, "_omnidraw_bridge", None)
-        if bridge is None:
-            return
-        await asyncio.to_thread(bridge.log_coexistence_hint)
+    # 部分旧宿主没有插件加载事件；仅跳过联动提示，不阻断配置迁移和签到。
+    if hasattr(filter, "on_plugin_loaded"):
+        @filter.on_plugin_loaded()
+        async def on_plugin_loaded(self, metadata) -> None:
+            """插件按字母序加载，本插件早于万象画卷初始化；待其加载完成后再补一次共存提示。"""
+            if getattr(metadata, "name", "") != "astrbot_plugin_omnidraw":
+                return
+            bridge = getattr(self, "_omnidraw_bridge", None)
+            if bridge is None:
+                return
+            await asyncio.to_thread(bridge.log_coexistence_hint)
 
     async def terminate(self):
         """插件卸载/停用时清理资源，并让并发调用等待同一清理任务。"""
@@ -669,7 +673,7 @@ class GetPxPlugin(
 
     # ──────────────────────────────────────────────────────────────
     # 配置读取（带类型校验）
-    # 正式配置按六个分组加载；读取层保留简单 dict 支持，不承担旧配置迁移。
+    # 六个顶层分组；签到子组优先于同名的旧版迁移字段。
     # ──────────────────────────────────────────────────────────────
 
     _CONFIG_GROUP_KEYS = (
@@ -693,6 +697,11 @@ class GetPxPlugin(
             if group is None:
                 continue
             try:
+                if group_key == "checkin_basic" and key.startswith("checkin_"):
+                    for section in CHECKIN_SECTIONS:
+                        fields = group.get(section)
+                        if isinstance(fields, dict) and key in fields:
+                            return fields[key]
                 if key in group:
                     return group[key]
             except Exception:
@@ -703,25 +712,8 @@ class GetPxPlugin(
             return default
 
     def _cfg_contains(self, key: str) -> bool:
-        config = getattr(self, "config", None)
-        if config is None:
-            return False
-        for group_key in self._CONFIG_GROUP_KEYS:
-            try:
-                group = config.get(group_key)
-            except Exception:
-                group = None
-            if group is None:
-                continue
-            try:
-                if key in group:
-                    return True
-            except Exception:
-                pass
-        try:
-            return key in config
-        except Exception:
-            return False
+        missing = object()
+        return self._cfg_get(key, missing) is not missing
 
     def _cleanup_retired_transport_config(self) -> None:
         """清理已停用的传输开关；旧扁平配置迁移已结束。"""

@@ -50,6 +50,10 @@ def plugin(config=None):
             "runtime",
         ):
             values = result.config.get(group, {})
+            if group == "checkin_basic" and isinstance(values, dict):
+                for name in settings_module.CHECKIN_SECTIONS:
+                    if key in values.get(name, {}):
+                        return values[name][key]
             if isinstance(values, dict) and key in values:
                 return values[key]
         return result.config.get(key, default)
@@ -104,14 +108,20 @@ def test_every_visible_grouped_schema_item_is_edited_or_delegated():
         for group in snapshot["groups"]
         for field in group["fields"]
     }
+    expected = {}
     for group_key in expected_groups:
         for key, spec in schema[group_key]["items"].items():
             if spec.get("invisible"):
-                assert (group_key, key) not in fields
-            else:
-                field = fields[(group_key, key)]
-                delegated = spec.get("type") == "template_list" or key in SAFETY_KEYS
-                assert bool(field.get("delegated")) == delegated
+                continue
+            children = spec["items"] if spec["type"] == "object" else {key: spec}
+            for child, definition in children.items():
+                if not definition.get("invisible"):
+                    expected[group_key, child] = definition
+    assert fields.keys() == expected.keys()
+    assert len(fields) == sum(len(group["fields"]) for group in snapshot["groups"])
+    for path, spec in expected.items():
+        delegated = spec["type"] == "template_list" or path[1] in SAFETY_KEYS
+        assert bool(fields[path].get("delegated")) == delegated
 
 
 @pytest.mark.parametrize(
@@ -614,7 +624,7 @@ def test_multiselect_keeps_stored_legacy_values_without_widening_options():
         target,
         {"checkin_basic": {"checkin_hitokoto_categories": ["全部", "旧分类"]}},
     )
-    assert target.config["checkin_basic"]["checkin_hitokoto_categories"] == [
+    assert target.config["checkin_basic"]["greeting"]["checkin_hitokoto_categories"] == [
         "全部",
         "旧分类",
     ]
@@ -635,7 +645,7 @@ def test_multiselect_keeps_stored_legacy_values_without_widening_options():
             target,
             {"checkin_basic": {"checkin_hitokoto_categories": ["全部", "旧分类"]}},
         )
-    assert target.config["checkin_basic"]["checkin_hitokoto_categories"] == ["全部"]
+    assert target.config["checkin_basic"]["greeting"]["checkin_hitokoto_categories"] == ["全部"]
 
 
 def test_list_without_options_is_read_only_and_rejected(monkeypatch):
@@ -656,7 +666,7 @@ def test_list_without_options_is_read_only_and_rejected(monkeypatch):
 
 def test_failed_real_save_restores_group_container_and_list_reference(tmp_path):
     config, _schema = _real_config(tmp_path)
-    categories = config["checkin_basic"]["checkin_hitokoto_categories"]
+    categories = config["checkin_basic"]["greeting"]["checkin_hitokoto_categories"]
     runtime_group = config["runtime"]
     # 真实 AstrBotConfig 序列化失败：不可序列化值只用于触发保存异常。
     config["runtime"]["bad"] = object()
@@ -669,7 +679,7 @@ def test_failed_real_save_restores_group_container_and_list_reference(tmp_path):
                 "runtime": {"rate_limit_seconds": 5},
             },
         )
-    assert config["checkin_basic"]["checkin_hitokoto_categories"] is categories
+    assert config["checkin_basic"]["greeting"]["checkin_hitokoto_categories"] is categories
     assert categories == ["全部"]
     assert config["runtime"] is runtime_group
     assert config["runtime"]["rate_limit_seconds"] == 3
