@@ -6,11 +6,11 @@
 
 AstrBot 图片与签到插件，支持 Lolicon / Pixiv 搜图、模型取图、每日签到和金币商店。
 
-![AstrBot](https://img.shields.io/badge/AstrBot-plugin-5865f2?style=flat-square)
-![Version](https://img.shields.io/badge/version-4.0.0-22c55e?style=flat-square)
-![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab?style=flat-square)
-![Platform](https://img.shields.io/badge/platform-OneBot%20%2F%20aiocqhttp-f97316?style=flat-square)
-![License](https://img.shields.io/badge/license-MIT-3b82f6?style=flat-square)
+![版本 4.0.0](https://img.shields.io/badge/version-4.0.0-blue?style=flat-square)
+![许可证 MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)
+[![AstrBot ≥ 4.16](https://img.shields.io/badge/AstrBot-%3E%3D4.16-orange?style=flat-square)](#运行环境)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue?style=flat-square)](#运行环境)
+[![NapCat 推荐 4.18.42+](https://img.shields.io/badge/NapCat-推荐%204.18.42%2B-8b5cf6?style=flat-square)](#运行环境)
 
 <a href="https://qm.qq.com/q/cPQnFNtdN6"><img alt="QQ Group" src="https://img.shields.io/badge/QQ%E7%BE%A4-Bot%E6%B5%8B%E8%AF%95%E7%BE%A4-12B7F5?style=flat-square&logo=tencentqq&logoColor=white" /></a>
 
@@ -31,6 +31,13 @@ AstrBot 图片与签到插件，支持 Lolicon / Pixiv 搜图、模型取图、�
 - [更多文档（完整指令、配置说明、更新日志）](#更多文档)
 
 ## 快速开始
+
+### 运行环境
+
+需要 **AstrBot 4.16 及以上版本** 和 **Python 3.10 及以上版本**，通过 `aiocqhttp` 适配器连接 OneBot v11 协议端。
+
+> [!TIP]
+> 使用 NapCat 时，推荐 **4.18.42 或更高版本**。有用户反馈，插件 v3.9.0 搭配 NapCat 4.18.38 时，`/p` 发图出现 `sendMsg` 超时（`retcode=1200`），升级 NapCat 至 4.18.42 后恢复正常。详见 [#36](https://github.com/shitianyaa/astrbot_plugin_get_px/issues/36)。
 
 ### 安装与首次使用
 
