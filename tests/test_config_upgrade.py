@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from astrbot.api import AstrBotConfig
 
+from plugin_api.settings import migrate_checkin_sections, save_settings, settings_snapshot
 from group_safety import LEGACY_KEYS, VERSION_KEY, SessionSafetyService
 
 
@@ -48,8 +49,14 @@ async def test_v3_8_0_grouped_config_survives_framework_load_save_and_reload(tmp
     path.write_bytes(FIXTURE.read_bytes())
     old = json.loads(FIXTURE.read_text(encoding="utf-8"))
     config = AstrBotConfig(config_path=str(path), schema=deepcopy(SCHEMA))
+
+    def default(field):
+        if field["type"] == "object":
+            return {k: default(v) for k, v in field["items"].items()}
+        return field["default"]
+
     expected = {
-        group: {key: old[group].get(key, field["default"]) for key, field in spec["items"].items()}
+        group: {key: old[group].get(key, default(field)) for key, field in spec["items"].items()}
         for group, spec in SCHEMA.items()
     }
     assert dict(config) == expected
@@ -58,9 +65,11 @@ async def test_v3_8_0_grouped_config_survives_framework_load_save_and_reload(tmp
     plugin = object.__new__(GetPxPlugin)
     plugin.config = config
     plugin._cleanup_retired_transport_config()
-    for group in expected.values():
+    migrate_checkin_sections(config)
+    for name, group in expected.items():
         for key, value in group.items():
-            assert plugin._cfg_get(key) == value
+            if SCHEMA[name]["items"][key]["type"] != "object":
+                assert plugin._cfg_get(key) == value
     assert "dedupe_days" not in config["content_dedupe"]
     assert "webui_font_source" not in config["runtime"]
     assert plugin._cfg_int("p_coin_cost", 20, 0, 200) == 35
@@ -78,6 +87,8 @@ async def test_v3_8_0_grouped_config_survives_framework_load_save_and_reload(tmp
     config.save_config()
     reloaded = AstrBotConfig(config_path=str(path), schema=deepcopy(SCHEMA))
     assert reloaded["pixiv_source"]["preferred_image_source"] == "Pixiv"
+    assert reloaded["checkin_basic"]["greeting"]["checkin_hitokoto_categories"] == ["动画"]
+    assert reloaded["checkin_basic"]["card"]["checkin_avatar_enabled"] is False
     assert reloaded["content_dedupe"][LEGACY_KEYS[0]] == []
     from group_safety import CONFIG_KEY
     reloaded["content_dedupe"][CONFIG_KEY] = [{"__template_key": "safety_group", "name": "新分组", "sessions": ["qq:GroupMessage:10001"], "allow_r18": True, "custom_terms": ["人工词"]}]
@@ -139,3 +150,117 @@ def test_init_client_ignores_retired_url_and_reuses_pixiv_client(monkeypatch):
     factory.assert_called_once_with(
         refresh_token="fixture-token", request_timeout=30.0, proxy_url=""
     )
+
+def test_checkin_section_schema_and_conditions():
+    items = SCHEMA["checkin_basic"]["items"]
+    groups = {k: v for k, v in items.items() if v["type"] == "object"}
+    assert set(groups) == {"affection", "streak", "card", "greeting"}
+    assert {k for k, v in items.items() if not v.get("invisible") and k not in groups} == {
+        "checkin_enabled", "checkin_bot_name", "checkin_coin_min", "checkin_coin_max"
+    }
+    for group in groups.values():
+        assert group["collapsed"] is True
+        for key, spec in group["items"].items():
+            assert items[key]["invisible"] is True
+            assert spec["type"] == items[key]["type"]
+            assert spec["default"] == items[key]["default"]
+            for parent, value in spec.get("condition", {}).items():
+                control = group["items"][parent]
+                assert value in control.get("options", [True, False])
+
+
+def test_reward_settings_upgrade_then_partial_edit_and_reload(tmp_path, monkeypatch):
+    path = tmp_path / "plugin.json"
+    old = {
+        "checkin_affection_bonus_step_percent": 12,
+        "checkin_streak_step_days": 3,
+        "checkin_streak_coin_bonus": 0,
+        "checkin_streak_affection_bonus": 0.27,
+        "checkin_streak_affection_bonus_max": 1.5,
+        "checkin_hitokoto_categories": [],
+    }
+    path.write_text(json.dumps({"checkin_basic": old}), encoding="utf-8")
+    plugin = object.__new__(GetPxPlugin)
+    config = AstrBotConfig(config_path=str(path), schema=deepcopy(SCHEMA))
+    plugin.config = config
+    migrate_checkin_sections(config)
+    assert all(plugin._cfg_get(k) == v for k, v in old.items())
+    settings = plugin._checkin_reward_settings()
+    assert settings.affection_bonus_step_percent == 12 and settings.streak_coin_bonus == 0
+    patch = {"checkin_basic": {
+        "checkin_streak_step_days": 7,
+        "checkin_coin_min": 60,
+    }}
+    assert save_settings(plugin, patch) == patch
+    plugin.config = AstrBotConfig(config_path=str(path), schema=deepcopy(SCHEMA))
+    before = path.read_bytes()
+    with monkeypatch.context() as m:
+        m.setattr(AstrBotConfig, "save_config", Mock(side_effect=AssertionError("repeated migration")))
+        migrate_checkin_sections(plugin.config)
+    assert path.read_bytes() == before
+    values = {
+        field["key"]: field["value"]
+        for group in settings_snapshot(plugin)["groups"] if group["key"] == "checkin_basic"
+        for field in group["fields"]
+    }
+    for key, value in (old | patch["checkin_basic"]).items():
+        assert plugin._cfg_get(key) == values[key] == value
+    assert plugin._checkin_reward_settings().affection_bonus_step_percent == 12
+
+
+def test_checkin_migration_failure_rolls_back_and_retries(tmp_path, monkeypatch):
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"checkin_basic": {
+        "checkin_streak_step_days": 3,
+        "checkin_streak_coin_bonus": 77,
+        "streak": {"checkin_streak_coin_bonus": 22},
+    }}), encoding="utf-8")
+    config = AstrBotConfig(config_path=str(path), schema=deepcopy(SCHEMA))
+    basic = config["checkin_basic"]
+    original = deepcopy(basic)
+    before = path.read_bytes()
+    with monkeypatch.context() as m:
+        m.setattr(AstrBotConfig, "save_config", Mock(side_effect=OSError("save failed")))
+        with pytest.raises(OSError):
+            migrate_checkin_sections(config)
+    assert basic == original and config["checkin_basic"] is basic
+    assert path.read_bytes() == before
+    migrate_checkin_sections(config)
+    assert basic["streak"]["checkin_streak_step_days"] == 3
+    assert basic["streak"]["checkin_streak_coin_bonus"] == 22
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["original", "grouped"])
+@pytest.mark.parametrize(("enabled", "rate", "expected"), [
+    (False, 12, 0), (False, 5, 0), (True, 0, 0), (True, 12, 12),
+])
+def test_retired_level_switch_migrates_only_once(tmp_path, nested, enabled, rate, expected):
+    switch = "checkin_affection_bonus_enabled"
+    percent = "checkin_affection_bonus_step_percent"
+    old = {switch: enabled, percent: rate}
+    basic = {"affection": old} if nested else old
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"checkin_basic": basic}), encoding="utf-8")
+    plugin = object.__new__(GetPxPlugin)
+
+    def reload_config():
+        plugin.config = AstrBotConfig(config_path=str(path), schema=deepcopy(SCHEMA))
+        migrate_checkin_sections(plugin.config)
+        return plugin._checkin_reward_settings().affection_bonus_step_percent
+
+    assert reload_config() == expected
+    assert reload_config() == expected
+    specs = SCHEMA["checkin_basic"]["items"]["affection"]["items"]
+    assert [key for key, spec in specs.items() if not spec.get("invisible")] == [percent]
+    assert "condition" not in specs[percent]
+    fields = {
+        field["key"]: field for group in settings_snapshot(plugin)["groups"]
+        for field in group["fields"]
+    }
+    assert switch not in fields
+    assert fields[percent]["value"] == expected
+    with pytest.raises(ValueError):
+        save_settings(plugin, {"checkin_basic": {switch: False}})
+    for new_rate in (8, 0, 5):
+        save_settings(plugin, {"checkin_basic": {percent: new_rate}})
+        assert reload_config() == new_rate

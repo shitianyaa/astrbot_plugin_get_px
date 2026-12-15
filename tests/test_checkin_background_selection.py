@@ -122,7 +122,7 @@ class CheckinBackgroundSelectionTest(unittest.IsolatedAsyncioTestCase):
         schema_path = Path(__file__).resolve().parents[1] / "_conf_schema.json"
         schema = json.loads(schema_path.read_text(encoding="utf-8"))
 
-        basic = schema["checkin_basic"]["items"]
+        basic = schema["checkin_basic"]["items"]["greeting"]["items"]
         self.assertEqual(basic["checkin_greeting_mode"]["default"], "hitokoto")
         self.assertEqual(
             basic["checkin_greeting_mode"]["options"],

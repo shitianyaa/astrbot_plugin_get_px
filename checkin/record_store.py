@@ -11,11 +11,6 @@ import sqlite3
 from .models import (
     BOOST_MULTIPLIER,
     BOOST_PRODUCTS,
-    STREAK_AFFECTION_BONUS,
-    STREAK_AFFECTION_BONUS_MAX,
-    STREAK_COIN_BONUS,
-    STREAK_COIN_BONUS_MAX,
-    STREAK_STEP_DAYS,
     BackgroundRefreshResult,
     BoostPurchaseResult,
     CheckinProfile,
@@ -24,12 +19,16 @@ from .models import (
     CoinSpendResult,
 )
 from .rules import (
+    LEGACY_REWARD_SETTINGS,
+    CheckinRewardSettings,
     boost_remaining_days,
     boost_status_text,
+    calculate_checkin_reward,
     daily_base_reward as _daily_base_reward,
     daily_note as _daily_note,
     is_boost_active,
     parse_date as _parse_date,
+    validate_reward_settings,
 )
 from .snapshot import validate_greeting_source as _validate_greeting_source
 from .quality import validate_checkin_render_tier
@@ -207,6 +206,7 @@ class RecordStoreMixin:
         group_id: str = "",
         group_name: str = "",
         platform: str = "",
+        reward_settings: CheckinRewardSettings | None = None,
     ) -> CheckinResult:
         user_id = str(user_id or "")
         if not user_id:
@@ -226,6 +226,7 @@ class RecordStoreMixin:
                 str(group_id or ""),
                 str(group_name or ""),
                 str(platform or ""),
+                reward_settings,
             )
 
     async def purchase_boost(self, *, user_id: str, days: int) -> BoostPurchaseResult:
@@ -701,6 +702,7 @@ class RecordStoreMixin:
         group_id: str,
         group_name: str,
         platform: str,
+        reward_settings: CheckinRewardSettings | None,
     ) -> CheckinResult:
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -772,6 +774,12 @@ class RecordStoreMixin:
                         duplicate=True,
                     )
 
+                policy = (
+                    LEGACY_REWARD_SETTINGS
+                    if reward_settings is None
+                    else validate_reward_settings(reward_settings)
+                )
+
                 previous_date = _parse_date(profile.last_checkin_date)
                 today = date.fromisoformat(date_key)
                 if previous_date == today - timedelta(days=1):
@@ -781,22 +789,30 @@ class RecordStoreMixin:
 
                 total_days = profile.total_days + 1
                 base_coins, base_affection = _daily_base_reward(user_id, date_key)
-                streak_steps = streak_days // STREAK_STEP_DAYS
-                bonus_coins = min(
-                    streak_steps * STREAK_COIN_BONUS, STREAK_COIN_BONUS_MAX
-                )
-                bonus_affection = min(
-                    streak_steps * STREAK_AFFECTION_BONUS,
-                    STREAK_AFFECTION_BONUS_MAX,
-                )
                 boost_active = is_boost_active(profile, date_key)
-                affection_reward = round(base_affection + bonus_affection, 2)
-                if boost_active:
-                    affection_reward = round(affection_reward * BOOST_MULTIPLIER, 2)
-                coins_reward = base_coins + bonus_coins
+                reward = calculate_checkin_reward(
+                    user_id=user_id,
+                    date_key=date_key,
+                    base_coins=base_coins,
+                    base_affection=base_affection,
+                    streak_days=streak_days,
+                    affection=profile.affection,
+                    boost_active=boost_active,
+                    reward_settings=policy,
+                )
+                base_coins = reward.base_coins
+                bonus_coins = reward.bonus_coins
+                bonus_affection = reward.bonus_affection
+                coins_reward = reward.coins_reward
+                affection_reward = reward.affection_reward
                 new_coins = profile.coins + coins_reward
                 new_affection = round(profile.affection + affection_reward, 2)
-                note = _daily_note(user_id, date_key, streak_days)
+                note = _daily_note(
+                    user_id,
+                    date_key,
+                    streak_days,
+                    milestone=reward.streak_milestone,
+                )
 
                 conn.execute(
                     """

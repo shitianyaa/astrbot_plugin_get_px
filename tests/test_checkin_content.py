@@ -39,6 +39,14 @@ def make_record(**overrides: object) -> CheckinRecord:
         "updated_at": "2026-07-11T08:00:00+08:00",
     }
     values.update(overrides)
+    if (
+        "note" not in overrides
+        and values["streak_days_after"] > 0
+        and values["streak_days_after"] % 7 == 0
+    ):
+        values["note"] = (
+            f"连续 {values['streak_days_after']} 天，奖励加成已生效"
+        )
     return CheckinRecord(**values)  # type: ignore[arg-type]
 
 
@@ -135,6 +143,37 @@ def test_event_priority_holiday_then_milestone_then_streak_then_normal() -> None
     assert milestone.event_key == "milestone"
     assert streak.event_key == "streak"
     assert normal.event_key == "normal"
+
+
+def test_streak_event_uses_persisted_note_not_current_cadence() -> None:
+    profile = make_profile()
+    saved_milestone = resolve_checkin_content(
+        make_record(
+            total_days_after=31,
+            streak_days_after=9,
+            note="连续 9 天，奖励加成已生效",
+        ),
+        profile,
+    )
+    no_saved_milestone = resolve_checkin_content(
+        make_record(total_days_after=31, streak_days_after=9, note="普通问候"),
+        profile,
+    )
+    historical_event = resolve_checkin_content(
+        make_record(
+            total_days_after=31,
+            streak_days_after=9,
+            note="旧版记录",
+            event_key="streak",
+        ),
+        profile,
+    )
+
+    assert saved_milestone.event_key == "streak"
+    assert saved_milestone.title == "连续相遇"
+    assert saved_milestone.event_label == "连续签到 9 天"
+    assert no_saved_milestone.event_key == "normal"
+    assert historical_event.event_key == "streak"
 
 
 def test_known_lunar_festivals_are_resolved_with_lunar_python() -> None:

@@ -28,7 +28,7 @@ from astrbot_plugin_get_px.checkin.quality import (  # noqa: E402
     CHECKIN_JPEG_QUALITY,
     CHECKIN_RENDER_TIERS,
 )
-from scripts.generate_checkin_event_matrix import make_profile, make_record  # noqa: E402
+from scripts.generate_checkin_event_matrix import Scenario, make_profile, make_record  # noqa: E402
 
 
 def _fixture_background(output_dir: Path) -> Path:
@@ -48,24 +48,16 @@ def _fixture_background(output_dir: Path) -> Path:
 
 
 def _render_data(background_path: Path) -> dict[str, Any]:
-    scenario = type(
-        "Scenario",
-        (),
-        {
-            "date_key": "2026-07-20",
-            "total_days": 12,
-            "streak_days": 5,
-            "affection": 66.6,
-            "boost": False,
-            "birthday": "",
-            "custom_event": "",
-            "secondary_events": (),
-            "online_holiday": None,
-            "username": "T2I 测试用户",
-            "greeting_override": "",
-            "with_artwork": True,
-        },
-    )()
+    scenario = Scenario(
+        "quality-probe",
+        "T2I quality probe",
+        date_key="2026-07-20",
+        total_days=12,
+        streak_days=5,
+        affection=66.6,
+        username="T2I 测试用户",
+        streak_event=False,
+    )
     background = CardBackground(
         image_path=str(background_path),
         mode="pixiv_daily",

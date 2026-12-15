@@ -140,6 +140,7 @@ class CheckinApplicationMixin:
                 group_id=group_id,
                 group_name=group_name,
                 platform=platform,
+                reward_settings=self._checkin_reward_settings(),
             )
         except Exception as e:
             logger.error(

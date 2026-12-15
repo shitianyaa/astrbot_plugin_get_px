@@ -24,6 +24,19 @@ class Config(dict):
             raise OSError("persist failed")
 
 
+class JsonConfig(Config):
+    def __init__(self, path: Path, **values):
+        super().__init__(**values)
+        self.path = path
+        self.path.write_text(json.dumps(self, ensure_ascii=False), encoding="utf-8")
+
+    def save_config(self):
+        self.saves += 1
+        if self.fail_save:
+            raise OSError("persist failed")
+        self.path.write_text(json.dumps(self, ensure_ascii=False), encoding="utf-8")
+
+
 def plugin(config=None):
     result = SimpleNamespace(config=config if config is not None else Config())
 
@@ -37,6 +50,10 @@ def plugin(config=None):
             "runtime",
         ):
             values = result.config.get(group, {})
+            if group == "checkin_basic" and isinstance(values, dict):
+                for name in settings_module.CHECKIN_SECTIONS:
+                    if key in values.get(name, {}):
+                        return values[name][key]
             if isinstance(values, dict) and key in values:
                 return values[key]
         return result.config.get(key, default)
@@ -91,14 +108,20 @@ def test_every_visible_grouped_schema_item_is_edited_or_delegated():
         for group in snapshot["groups"]
         for field in group["fields"]
     }
+    expected = {}
     for group_key in expected_groups:
         for key, spec in schema[group_key]["items"].items():
             if spec.get("invisible"):
-                assert (group_key, key) not in fields
-            else:
-                field = fields[(group_key, key)]
-                delegated = spec.get("type") == "template_list" or key in SAFETY_KEYS
-                assert bool(field.get("delegated")) == delegated
+                continue
+            children = spec["items"] if spec["type"] == "object" else {key: spec}
+            for child, definition in children.items():
+                if not definition.get("invisible"):
+                    expected[group_key, child] = definition
+    assert fields.keys() == expected.keys()
+    assert len(fields) == sum(len(group["fields"]) for group in snapshot["groups"])
+    for path, spec in expected.items():
+        delegated = spec["type"] == "template_list" or path[1] in SAFETY_KEYS
+        assert bool(fields[path].get("delegated")) == delegated
 
 
 @pytest.mark.parametrize(
@@ -190,33 +213,204 @@ def test_failed_save_restores_original_nonmapping_group():
 
 
 @pytest.mark.asyncio
-async def test_settings_api_reads_validates_and_updates_configuration():
-    target = plugin(Config())
+async def test_settings_api_reads_validates_and_updates_configuration(tmp_path):
+    config = JsonConfig(tmp_path / "astrbot.json")
+    target = plugin(config)
     target.checkin_store = None
     target.image_index = None
     api = PluginWebApi(
         target, plugin_name="x", log_prefix="[x]", internal_error_message="internal"
     )
-    app = Quart(__name__)
-    app.add_url_rule("/settings", view_func=api.settings, methods=["GET"])
-    app.add_url_rule(
-        "/settings/update", view_func=api.settings_update, methods=["POST"]
+    registered = []
+    target.context = SimpleNamespace(
+        registered_web_apis=registered,
+        register_web_api=lambda route, handler, methods, _description: registered.append(
+            (route, handler, tuple(methods), _description)
+        )
     )
+    api.register()
+    app = Quart(__name__)
+    for route, handler, methods, _description in registered:
+        if route in {"/x/settings", "/x/settings/update"}:
+            app.add_url_rule(route, view_func=handler, methods=methods)
+    assert {route for route, _handler, _methods, _description in registered} >= {
+        "/x/settings", "/x/settings/update"
+    }
+    assert next(methods for route, _handler, methods, _desc in registered if route == "/x/settings") == ("GET",)
+    assert next(methods for route, _handler, methods, _desc in registered if route == "/x/settings/update") == ("POST",)
     client = app.test_client()
 
-    snapshot = await client.get("/settings")
+    snapshot = await client.get("/x/settings")
     assert (await snapshot.get_json())["success"] is True
     update = await client.post(
-        "/settings/update",
+        "/x/settings/update",
         json={"groups": {"checkin_basic": {"checkin_enabled": False}}},
     )
     assert update.status_code == 200
-    assert (await update.get_json())["reload_required"] is True
+    update_body = await update.get_json()
+    assert update_body["reload_required"] is True
+    assert update_body["values"] == {"checkin_basic": {"checkin_enabled": False}}
+    assert target.config["checkin_basic"]["checkin_enabled"] is False
+    assert target.config.saves == 1
+    persisted = config.path.read_bytes()
+    assert json.loads(persisted)["checkin_basic"]["checkin_enabled"] is False
     invalid = await client.post(
-        "/settings/update",
+        "/x/settings/update",
         json={"groups": {"runtime": {"_grouped_config_migrated": True}}},
     )
     assert invalid.status_code == 400
+    assert target.config.saves == 1
+    assert config.path.read_bytes() == persisted
+
+    config.fail_save = True
+    failed = await client.post(
+        "/x/settings/update",
+        json={"groups": {"checkin_basic": {"checkin_enabled": True}}},
+    )
+    assert failed.status_code == 500
+    assert target.config["checkin_basic"]["checkin_enabled"] is False
+    assert config.path.read_bytes() == persisted
+    assert target.config.saves == 2
+
+    api.unregister()
+    assert not any(route in {"/x/settings", "/x/settings/update"} for route, *_ in registered)
+
+
+def test_explicit_group_token_edit_removes_legacy_root_and_restores_on_failure():
+    root_token = "legacy-secret-value"
+    grouped = {"pixiv_refresh_token": "group-secret-value"}
+    target = plugin(Config(pixiv_refresh_token=root_token, pixiv_source=grouped))
+    save_settings(target, {"pixiv_source": {"pixiv_refresh_token": ""}})
+    assert "pixiv_refresh_token" not in target.config
+    assert target.config["pixiv_source"] is grouped
+    assert grouped["pixiv_refresh_token"] == ""
+    assert target.config.saves == 1
+    save_settings(target, {"pixiv_source": {"pixiv_refresh_token": "fresh-token"}})
+    assert "pixiv_refresh_token" not in target.config
+    assert grouped["pixiv_refresh_token"] == "fresh-token"
+    assert target.config.saves == 2
+
+    failed_group = {"pixiv_refresh_token": "group-secret-value"}
+    failed = plugin(Config(pixiv_refresh_token=root_token, pixiv_source=failed_group))
+    failed.config.fail_save = True
+    with pytest.raises(OSError):
+        save_settings(failed, {"pixiv_source": {"pixiv_refresh_token": "new"}})
+    assert failed.config["pixiv_refresh_token"] == root_token
+    assert failed.config["pixiv_source"] is failed_group
+    assert failed_group["pixiv_refresh_token"] == "group-secret-value"
+
+    untouched = plugin(Config(pixiv_refresh_token=root_token))
+    save_settings(untouched, {"checkin_basic": {"checkin_enabled": False}})
+    assert untouched.config["pixiv_refresh_token"] == root_token
+
+
+def test_native_config_save_recovery_matches_sdk_capabilities(tmp_path, monkeypatch):
+    from astrbot.core.config.astrbot_config import AstrBotConfig
+
+    config_path = tmp_path / "cmd_config.json"
+    initial_bytes = json.dumps(
+        {
+            "pixiv_refresh_token": "legacy-secret",
+            "pixiv_source": {"pixiv_refresh_token": "group-secret", "max_count": 5},
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    config_path.write_bytes(initial_bytes)
+    native = AstrBotConfig(
+        config_path=str(config_path),
+        default_config={
+            "pixiv_refresh_token": "",
+            "pixiv_source": {"pixiv_refresh_token": "", "max_count": 5},
+        },
+    )
+    initial_bytes = config_path.read_bytes()
+    target = plugin(native)
+    atomic = callable(getattr(native, "_prepare_config_snapshot", None)) and callable(
+        getattr(native, "_write_config_snapshot", None)
+    )
+
+    if atomic:
+        before = set(tmp_path.iterdir())
+        original_save = AstrBotConfig.save_config
+        calls = []
+
+        def counted_save(self, *args, **kwargs):
+            calls.append(1)
+            return original_save(self, *args, **kwargs)
+
+        monkeypatch.setattr(AstrBotConfig, "save_config", counted_save)
+        old_revision = getattr(native, "_save_revision", None)
+        save_settings(target, {"pixiv_source": {"pixiv_refresh_token": ""}})
+        assert len(calls) == 1
+        assert native["pixiv_source"]["pixiv_refresh_token"] == ""
+        assert "pixiv_refresh_token" not in native
+        if old_revision is not None:
+            assert native._save_revision >= old_revision
+        assert not [p for p in tmp_path.iterdir() if "rollback-" in p.name]
+        assert set(tmp_path.iterdir()) == before
+    else:
+        grouped = native["pixiv_source"]
+
+        def truncate_then_fail(_self):
+            config_path.write_bytes(b'{"partial":')
+            raise OSError("simulated legacy write failure")
+
+        monkeypatch.setattr(AstrBotConfig, "save_config", truncate_then_fail)
+        with pytest.raises(OSError):
+            save_settings(target, {"pixiv_source": {"pixiv_refresh_token": ""}})
+        assert config_path.read_bytes() == initial_bytes
+        assert native["pixiv_source"] is grouped
+        assert native["pixiv_source"]["pixiv_refresh_token"] == "group-secret"
+        assert native["pixiv_refresh_token"] == "legacy-secret"
+        assert not [p for p in tmp_path.iterdir() if "rollback-" in p.name]
+
+        writer_calls = []
+        monkeypatch.setattr(
+            AstrBotConfig, "save_config", lambda _self: writer_calls.append("save")
+        )
+
+        def fail_backup(**_kwargs):
+            raise OSError("simulated backup creation failure")
+
+        monkeypatch.setattr(settings_module.tempfile, "mkstemp", fail_backup)
+        with pytest.raises(OSError, match="backup creation"):
+            save_settings(target, {"pixiv_source": {"pixiv_refresh_token": ""}})
+        assert writer_calls == []
+        assert config_path.read_bytes() == initial_bytes
+
+        monkeypatch.undo()
+        def truncate_then_fail_again(_self):
+            config_path.write_bytes(b'{"partial":')
+            raise OSError("simulated write failure")
+
+        monkeypatch.setattr(AstrBotConfig, "save_config", truncate_then_fail_again)
+        original_replace = settings_module.os.replace
+        error_logs = []
+        monkeypatch.setattr(settings_module.logger, "error", error_logs.append)
+
+        def fail_restore(_source, _destination):
+            raise PermissionError("simulated restore failure")
+
+        monkeypatch.setattr(settings_module.os, "replace", fail_restore)
+        with pytest.raises(RuntimeError, match="原文件恢复失败"):
+            save_settings(target, {"pixiv_source": {"pixiv_refresh_token": ""}})
+        assert len(error_logs) == 1
+        assert "save_error_type=OSError" in error_logs[0]
+        assert "error_type=PermissionError" in error_logs[0]
+        assert "recovery_path=" in error_logs[0]
+        assert "legacy-secret" not in error_logs[0]
+        assert "group-secret" not in error_logs[0]
+        assert "simulated" not in error_logs[0]
+        backups = list(tmp_path.glob(".*.rollback-*.bak"))
+        assert len(backups) == 1 and backups[0].read_bytes() == initial_bytes
+        monkeypatch.setattr(settings_module.os, "replace", original_replace)
+        backups[0].unlink()
+
+        config_path.unlink()
+        with pytest.raises(OSError):
+            save_settings(target, {"pixiv_source": {"pixiv_refresh_token": ""}})
+        assert not config_path.exists()
+        assert not [p for p in tmp_path.iterdir() if "rollback-" in p.name]
 
 
 def test_slider_bounds_are_inclusive_and_rejected_patches_change_nothing():
@@ -430,7 +624,7 @@ def test_multiselect_keeps_stored_legacy_values_without_widening_options():
         target,
         {"checkin_basic": {"checkin_hitokoto_categories": ["全部", "旧分类"]}},
     )
-    assert target.config["checkin_basic"]["checkin_hitokoto_categories"] == [
+    assert target.config["checkin_basic"]["greeting"]["checkin_hitokoto_categories"] == [
         "全部",
         "旧分类",
     ]
@@ -451,7 +645,7 @@ def test_multiselect_keeps_stored_legacy_values_without_widening_options():
             target,
             {"checkin_basic": {"checkin_hitokoto_categories": ["全部", "旧分类"]}},
         )
-    assert target.config["checkin_basic"]["checkin_hitokoto_categories"] == ["全部"]
+    assert target.config["checkin_basic"]["greeting"]["checkin_hitokoto_categories"] == ["全部"]
 
 
 def test_list_without_options_is_read_only_and_rejected(monkeypatch):
@@ -472,7 +666,7 @@ def test_list_without_options_is_read_only_and_rejected(monkeypatch):
 
 def test_failed_real_save_restores_group_container_and_list_reference(tmp_path):
     config, _schema = _real_config(tmp_path)
-    categories = config["checkin_basic"]["checkin_hitokoto_categories"]
+    categories = config["checkin_basic"]["greeting"]["checkin_hitokoto_categories"]
     runtime_group = config["runtime"]
     # 真实 AstrBotConfig 序列化失败：不可序列化值只用于触发保存异常。
     config["runtime"]["bad"] = object()
@@ -485,7 +679,7 @@ def test_failed_real_save_restores_group_container_and_list_reference(tmp_path):
                 "runtime": {"rate_limit_seconds": 5},
             },
         )
-    assert config["checkin_basic"]["checkin_hitokoto_categories"] is categories
+    assert config["checkin_basic"]["greeting"]["checkin_hitokoto_categories"] is categories
     assert categories == ["全部"]
     assert config["runtime"] is runtime_group
     assert config["runtime"]["rate_limit_seconds"] == 3
@@ -562,3 +756,75 @@ async def test_settings_update_rejects_step_mismatch_without_mutating():
     )
     assert accepted.status_code == 200
     assert target.config["pixiv_source"]["p_coin_cost"] == 25
+
+
+def test_reward_coin_range_invariant_merges_partial_patches_before_mutation():
+    target = plugin(
+        Config(
+            checkin_basic={
+                "checkin_coin_min": 50,
+                "checkin_coin_max": 100,
+                "checkin_enabled": True,
+            }
+        )
+    )
+    before = deepcopy(target.config)
+    with pytest.raises(ValueError, match="下限不能大于上限"):
+        save_settings(
+            target,
+            {"checkin_basic": {"checkin_coin_min": 101, "checkin_enabled": False}},
+        )
+    assert target.config == before
+    assert target.config.saves == 0
+
+    save_settings(target, {"checkin_basic": {"checkin_coin_max": 200}})
+    save_settings(target, {"checkin_basic": {"checkin_coin_min": 100}})
+    assert target.config["checkin_basic"]["checkin_coin_max"] == 200
+    assert target.config["checkin_basic"]["checkin_coin_min"] == 100
+
+    save_settings(
+        target,
+        {"checkin_basic": {"checkin_coin_min": 0, "checkin_coin_max": 0}},
+    )
+    assert target.config["checkin_basic"]["checkin_coin_min"] == 0
+    assert target.config["checkin_basic"]["checkin_coin_max"] == 0
+
+
+def test_bad_native_coin_partner_blocks_only_coin_edit_and_is_repairable():
+    reversed_pair = plugin(
+        Config(checkin_basic={"checkin_coin_min": 150, "checkin_coin_max": 100})
+    )
+    save_settings(reversed_pair, {"checkin_basic": {"checkin_enabled": False}})
+    assert reversed_pair.config.saves == 1
+    # An unrelated edit is allowed; a min-only edit repairs this reversed pair.
+    save_settings(reversed_pair, {"checkin_basic": {"checkin_coin_min": 50}})
+    assert reversed_pair.config.saves == 2
+
+    bad = plugin(Config(checkin_basic={"checkin_coin_min": "bad", "checkin_coin_max": 100}))
+    save_settings(bad, {"checkin_basic": {"checkin_enabled": False}})
+    assert bad.config.saves == 1
+    with pytest.raises(ValueError):
+        save_settings(bad, {"checkin_basic": {"checkin_coin_max": 150}})
+    assert bad.config.saves == 1
+    save_settings(
+        bad,
+        {"checkin_basic": {"checkin_coin_min": 50, "checkin_coin_max": 50}},
+    )
+    assert bad.config.saves == 2
+
+
+def test_new_reward_controls_validate_bounds_steps_and_huge_numbers():
+    target = plugin(Config())
+    with pytest.raises(ValueError):
+        save_settings(target, {"checkin_basic": {"checkin_streak_step_days": 0}})
+    with pytest.raises(ValueError):
+        save_settings(
+            target,
+            {"checkin_basic": {"checkin_streak_affection_bonus": 0.001}},
+        )
+    with pytest.raises(ValueError):
+        save_settings(
+            target,
+            {"checkin_basic": {"checkin_streak_affection_bonus": 10**5000}},
+        )
+    assert target.config.saves == 0

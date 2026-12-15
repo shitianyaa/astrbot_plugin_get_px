@@ -8,7 +8,6 @@ from pathlib import Path
 
 from jinja2 import Template
 from PIL import Image, ImageDraw, ImageFont
-from playwright.async_api import async_playwright
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -23,6 +22,7 @@ from astrbot_plugin_get_px.checkin.card import (  # noqa: E402
 )
 from astrbot_plugin_get_px.checkin.content import resolve_checkin_content  # noqa: E402
 from astrbot_plugin_get_px.checkin.holiday import OnlineHoliday  # noqa: E402
+from astrbot_plugin_get_px.checkin.rules import daily_note  # noqa: E402
 
 
 OUTPUT_DIR = PROJECT_ROOT / "docs" / "images" / "checkin-event-matrix"
@@ -44,6 +44,7 @@ class Scenario:
     username: str = "测试用户"
     greeting_override: str = ""
     with_artwork: bool = True
+    streak_event: bool = False
 
 
 SCENARIOS = (
@@ -57,7 +58,7 @@ SCENARIOS = (
     Scenario("04-birthday", "生日", birthday="生日"),
     Scenario("05-custom-event", "自定义纪念日", custom_event="相遇纪念日"),
     Scenario("06-milestone", "累计签到里程碑", total_days=30),
-    Scenario("07-streak", "连续签到事件", total_days=31, streak_days=7),
+    Scenario("07-streak", "连续签到事件", total_days=31, streak_days=7, streak_event=True),
     Scenario("08-boost", "双倍加持", boost=True),
     Scenario(
         "09-birthday-combo",
@@ -67,6 +68,7 @@ SCENARIOS = (
         boost=True,
         birthday="生日",
         affection=80.0,
+        streak_event=True,
     ),
     Scenario(
         "10-holiday-combo",
@@ -74,6 +76,7 @@ SCENARIOS = (
         date_key="2026-10-01",
         total_days=30,
         streak_days=7,
+        streak_event=True,
     ),
     Scenario(
         "11-custom-combo",
@@ -82,6 +85,7 @@ SCENARIOS = (
         streak_days=14,
         boost=True,
         custom_event="第一次相遇纪念日",
+        streak_event=True,
     ),
     Scenario(
         "12-edge-content",
@@ -104,6 +108,7 @@ SCENARIOS = (
         secondary_events=("年度相遇纪念日",),
         total_days=30,
         streak_days=7,
+        streak_event=True,
     ),
 )
 
@@ -143,7 +148,14 @@ def make_record(scenario: Scenario) -> CheckinRecord:
         total_affection_after=scenario.affection,
         total_days_after=scenario.total_days,
         streak_days_after=scenario.streak_days,
-        note="",
+        note=daily_note(
+            "10001",
+            scenario.date_key,
+            scenario.streak_days,
+            milestone=True,
+        )
+        if scenario.streak_event
+        else "",
         background_mode="pixiv_daily" if scenario.with_artwork else "fallback",
         background_source="visual-matrix",
         background_illust_id="445566" if scenario.with_artwork else "",
@@ -168,6 +180,8 @@ def make_artwork() -> Path:
 
 
 async def render_matrix() -> list[dict[str, object]]:
+    from playwright.async_api import async_playwright
+
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     artwork_path = make_artwork()
     report: list[dict[str, object]] = []

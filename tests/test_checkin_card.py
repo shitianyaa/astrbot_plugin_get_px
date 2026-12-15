@@ -77,6 +77,20 @@ def _record() -> CheckinRecord:
 
 
 class CheckinCardViewModelTest(unittest.TestCase):
+    def test_streak_badge_uses_persisted_milestone_not_weekly_modulo(self):
+        milestone = replace(
+            _record(),
+            event_key="birthday",
+            streak_days_after=9,
+            note="连续 9 天，奖励加成已生效",
+        )
+        ordinary = replace(
+            milestone,
+            note="普通文案",
+        )
+        self.assertEqual(checkin_card._default_badges(milestone), ("连签9天",))
+        self.assertEqual(checkin_card._default_badges(ordinary), ())
+
     def test_prevalidated_background_reuses_encoding(self):
         background = CardBackground(
             image_path="already-validated.png", mode="pixiv_daily",

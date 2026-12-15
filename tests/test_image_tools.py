@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import sys
 from pathlib import Path
@@ -21,6 +22,20 @@ from astrbot_plugin_get_px.pixiv.delivery import DeliveryStatus
 from astrbot_plugin_get_px.pixiv.safety import ContentSafetyPolicy
 from astrbot_plugin_get_px.checkin import CheckinStore
 from test_p_coin_cost import _SearchFlowHarness, _FlowEvent, _illust
+
+
+def resolve_function_tool_executor():
+    modern_module = "astrbot.core.astr_agent_runtime.tool_executor"
+    try:
+        module = importlib.import_module(modern_module)
+    except ModuleNotFoundError as exc:
+        if exc.name not in {
+            "astrbot.core.astr_agent_runtime",
+            modern_module,
+        }:
+            raise
+        module = importlib.import_module("astrbot.core.astr_agent_tool_exec")
+    return module.FunctionToolExecutor
 
 
 class Event(_FlowEvent):
@@ -320,7 +335,7 @@ async def test_inflight_repeat_and_close_cancel_before_client_cleanup(tmp_path):
 
 @pytest.mark.asyncio
 async def test_actual_framework_executor_returns_text_and_does_not_resend(tmp_path):
-    from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
+    FunctionToolExecutor = resolve_function_tool_executor()
     from astrbot.core.agent.run_context import ContextWrapper
 
     from PIL import Image as PILImage
@@ -412,7 +427,7 @@ async def test_settlement_shortfall_is_reported_without_amounts_or_resending(tmp
 
 @pytest.mark.asyncio
 async def test_timeout_during_submit_remains_unknown_and_repeat_does_not_send(tmp_path):
-    from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
+    FunctionToolExecutor = resolve_function_tool_executor()
     from astrbot.core.agent.run_context import ContextWrapper
 
     plugin, context, paths = await setup_flow(tmp_path, items=1)
@@ -557,15 +572,26 @@ async def test_invalid_session_is_rejected_before_event_or_wallet_write(tmp_path
 @pytest.mark.asyncio
 async def test_initial_fetch_respects_selection_budget_without_retry(tmp_path):
     plugin, context, _ = await setup_flow(tmp_path, items=1)
-    context.tool_call_timeout = 0.02
+    context.tool_call_timeout = 1.0
+    fetch_started = asyncio.Event()
+    never_release = asyncio.Event()
 
     async def slow_fetch(*args, **kwargs):
-        await asyncio.Event().wait()
+        fetch_started.set()
+        await never_release.wait()
 
     plugin._fetch_source_candidates = AsyncMock(side_effect=slow_fetch)
     service = ImageToolService(plugin)
-    summary = await asyncio.wait_for(service.image(context, {}), timeout=2)
-    repeated = await service.image(context, {})
+    request = asyncio.create_task(service.image(context, {}))
+    try:
+        await asyncio.wait_for(fetch_started.wait(), timeout=5)
+        summary = await asyncio.wait_for(request, timeout=5)
+        repeated = await service.image(context, {})
+    finally:
+        if not request.done():
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
+        await service.close()
     assert summary["message"] and not summary["delivery"] and not summary["running"]
     assert repeated["duplicate_call"]
     plugin._fetch_source_candidates.assert_awaited_once()

@@ -25,22 +25,21 @@ except ImportError:  # Direct imports used by the test suite.
 from .models import (
     ACHIEVEMENTS,
     BOOST_MULTIPLIER,
-    STREAK_AFFECTION_BONUS,
-    STREAK_AFFECTION_BONUS_MAX,
-    STREAK_COIN_BONUS,
-    STREAK_COIN_BONUS_MAX,
-    STREAK_STEP_DAYS,
     CheckinProfile,
     CheckinRecord,
     CheckinResult,
 )
 from .rules import (
+    LEGACY_REWARD_SETTINGS,
+    CheckinRewardSettings,
     affection_level,
     boost_status_text,
+    calculate_checkin_reward,
     daily_base_reward,
     daily_note,
     is_boost_active,
     parse_date,
+    recorded_streak_event,
 )
 from .store import CheckinStore
 from .birthday import parse_month_day
@@ -183,12 +182,14 @@ class CheckinCommandMixin:
                 existing_record,
                 username=username,
                 bot_name=bot_name,
+                event_key=(
+                    "streak" if recorded_streak_event(existing_record) else ""
+                ),
                 background_mode="",
                 background_source="",
                 background_illust_id="",
                 background_title="",
                 background_author="",
-                event_key="",
                 event_label="",
                 greeting="",
                 greeting_source="local",
@@ -202,6 +203,7 @@ class CheckinCommandMixin:
                 now=now,
                 username=username,
                 bot_name=bot_name,
+                reward_settings=self._checkin_reward_settings(),
             )
         )
         content, user_title = await self._compose_checkin_content(
@@ -307,6 +309,7 @@ class CheckinCommandMixin:
         now: str,
         username: str,
         bot_name: str,
+        reward_settings: CheckinRewardSettings | None = None,
     ) -> CheckinRecord:
         today = date.fromisoformat(date_key)
         previous_date = parse_date(profile.last_checkin_date)
@@ -314,17 +317,27 @@ class CheckinCommandMixin:
             profile.streak_days + 1 if previous_date == today - timedelta(days=1) else 1
         )
         base_coins, base_affection = daily_base_reward(profile.user_id, date_key)
-        streak_steps = streak_days // STREAK_STEP_DAYS
-        bonus_coins = min(streak_steps * STREAK_COIN_BONUS, STREAK_COIN_BONUS_MAX)
-        bonus_affection = min(
-            streak_steps * STREAK_AFFECTION_BONUS,
-            STREAK_AFFECTION_BONUS_MAX,
-        )
         boost_active = is_boost_active(profile, date_key)
-        affection_reward = round(base_affection + bonus_affection, 2)
-        if boost_active:
-            affection_reward = round(affection_reward * BOOST_MULTIPLIER, 2)
-        coins_reward = base_coins + bonus_coins
+        policy = (
+            LEGACY_REWARD_SETTINGS
+            if reward_settings is None
+            else reward_settings
+        )
+        reward = calculate_checkin_reward(
+            user_id=profile.user_id,
+            date_key=date_key,
+            base_coins=base_coins,
+            base_affection=base_affection,
+            streak_days=streak_days,
+            affection=profile.affection,
+            boost_active=boost_active,
+            reward_settings=policy,
+        )
+        base_coins = reward.base_coins
+        bonus_coins = reward.bonus_coins
+        bonus_affection = reward.bonus_affection
+        affection_reward = reward.affection_reward
+        coins_reward = reward.coins_reward
         return CheckinRecord(
             date_key=date_key,
             user_id=profile.user_id,
@@ -342,7 +355,12 @@ class CheckinCommandMixin:
             total_affection_after=round(profile.affection + affection_reward, 2),
             total_days_after=profile.total_days + 1,
             streak_days_after=streak_days,
-            note=daily_note(profile.user_id, date_key, streak_days),
+            note=daily_note(
+                profile.user_id,
+                date_key,
+                streak_days,
+                milestone=reward.streak_milestone,
+            ),
             background_mode="",
             background_source="",
             background_illust_id="",

@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
-from test_image_tools import Event, setup_flow
+from test_image_tools import Event, resolve_function_tool_executor, setup_flow
 from test_p_coin_cost import _illust
 from astrbot_plugin_get_px.pixiv.client import PixivPage
 from astrbot_plugin_get_px.pixiv.discovery import CURSOR_LIMIT
@@ -566,7 +566,7 @@ async def test_explicit_concurrent_events_and_cancel_keep_first_claim(tmp_path):
 
 @pytest.mark.asyncio
 async def test_real_sdk_executor_exposes_query_tools_as_text(tmp_path):
-    from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
+    FunctionToolExecutor = resolve_function_tool_executor()
     from astrbot.core.agent.run_context import ContextWrapper
 
     plugin, context, _, service = await flow(tmp_path)

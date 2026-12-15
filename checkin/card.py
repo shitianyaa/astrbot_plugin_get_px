@@ -12,7 +12,7 @@ from astrbot.api import logger
 
 from .content import CheckinContent, MILESTONES
 from .models import ACHIEVEMENTS, CheckinProfile, CheckinRecord
-from .rules import affection_level, boost_remaining_days
+from .rules import affection_level, boost_remaining_days, recorded_streak_event
 from .themes import DEFAULT_CHECKIN_THEME_ID, get_checkin_theme
 
 
@@ -190,8 +190,7 @@ def _default_badges(record: CheckinRecord) -> tuple[str, ...]:
     if record.total_days_after in MILESTONES and record.event_key != "milestone":
         badges.append(f"{record.total_days_after}天")
     elif (
-        record.streak_days_after > 0
-        and record.streak_days_after % 7 == 0
+        recorded_streak_event(record)
         and record.event_key != "streak"
     ):
         badges.append(f"连签{record.streak_days_after}天")

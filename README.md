@@ -6,11 +6,11 @@
 
 AstrBot 图片与签到插件，支持 Lolicon / Pixiv 搜图、模型取图、每日签到和金币商店。
 
-![AstrBot](https://img.shields.io/badge/AstrBot-plugin-5865f2?style=flat-square)
-![Version](https://img.shields.io/badge/version-3.9.0-22c55e?style=flat-square)
-![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab?style=flat-square)
-![Platform](https://img.shields.io/badge/platform-OneBot%20%2F%20aiocqhttp-f97316?style=flat-square)
-![License](https://img.shields.io/badge/license-MIT-3b82f6?style=flat-square)
+![版本 4.0.0](https://img.shields.io/badge/version-4.0.0-blue?style=flat-square)
+![许可证 MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)
+[![AstrBot ≥ 4.16](https://img.shields.io/badge/AstrBot-%3E%3D4.16-orange?style=flat-square)](#运行环境)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue?style=flat-square)](#运行环境)
+[![NapCat 推荐 4.18.42+](https://img.shields.io/badge/NapCat-推荐%204.18.42%2B-8b5cf6?style=flat-square)](#运行环境)
 
 <a href="https://qm.qq.com/q/cPQnFNtdN6"><img alt="QQ Group" src="https://img.shields.io/badge/QQ%E7%BE%A4-Bot%E6%B5%8B%E8%AF%95%E7%BE%A4-12B7F5?style=flat-square&logo=tencentqq&logoColor=white" /></a>
 
@@ -31,6 +31,13 @@ AstrBot 图片与签到插件，支持 Lolicon / Pixiv 搜图、模型取图、�
 - [更多文档（完整指令、配置说明、更新日志）](#更多文档)
 
 ## 快速开始
+
+### 运行环境
+
+需要 **AstrBot 4.16 及以上版本** 和 **Python 3.10 及以上版本**，通过 `aiocqhttp` 适配器连接 OneBot v11 协议端。
+
+> [!TIP]
+> 使用 NapCat 时，推荐 **4.18.42 或更高版本**。有用户反馈，插件 v3.9.0 搭配 NapCat 4.18.38 时，`/p` 发图出现 `sendMsg` 超时（`retcode=1200`），升级 NapCat 至 4.18.42 后恢复正常。详见 [#36](https://github.com/shitianyaa/astrbot_plugin_get_px/issues/36)。
 
 ### 安装与首次使用
 
@@ -64,7 +71,7 @@ AstrBot 图片与签到插件，支持 Lolicon / Pixiv 搜图、模型取图、�
 ### 升级提醒
 
 > [!WARNING]
-> 升级前备份插件配置和数据目录。早于 v3.8.0 的版本须先升级到 v3.8.0 并确认配置迁移成功；v2.8.x 或已有数据库无版本号时，还须先经过 v3.0.0 完成数据迁移。代理地址默认留空，仍使用直连；图片去重使用固定窗口。管理中心改用系统字体，原在线字体设置不再生效。详见[配置升级基线](docs/project/configuration.md#升级基线)及[本次版本说明](CHANGELOG.md#v390-2026-11-20)。
+> 升级前备份插件配置和数据目录。早于 v3.8.0 的版本须先升级到 v3.8.0 并确认配置迁移成功；v2.8.x 或已有数据库无版本号时，还须先经过 v3.0.0 完成数据迁移。代理地址默认留空，仍使用直连；图片去重使用固定窗口。管理中心改用系统字体，原在线字体设置不再生效。详见[配置升级基线](docs/project/configuration.md#升级基线)及[本次版本说明](CHANGELOG.md#v400-2026-12-10)。
 
 ## 图片获取
 
@@ -134,7 +141,9 @@ AstrBot 图片与签到插件，支持 Lolicon / Pixiv 搜图、模型取图、�
 
 也可直接发送纯文本「签到」。每天领取一次奖励，在不同群签到会分别记录群榜，不重复发金币。重复签到复用当天卡片；安全规则不同的聊天分别缓存。
 
-金币可用于加持、刷新背景和购买主题。背景刷新默认 **100 金币**，非默认主题每套 **1500 金币**，均可配置；默认「米白」免费。生日、称号、问候等用法见[签到说明](docs/user/checkin.md)。
+金币可用于加持、刷新背景和购买主题。背景刷新默认 **100 金币**，非默认主题每套 **1500 金币**，均可配置；默认「米白」免费。生日、称号、问候等用法见[签到说明](docs/user/checkin.md)。新签到默认按签到前好感度等级增加金币（每级 5%，最高等级 20%；可设为每级最多 25%，即最高档最多 100%），基础金币范围默认 50–100；连签奖励默认每 7 天增加 10 金币和 0.10 好感度，各自设有上限。等级加成按基础和连签金币之和计算，向下取整。配置仅影响新签到，既有记录与重复签到不会重算。
+
+在「插件配置 → 签到基础」可直接调整开关、角色名与基础金币范围。展开「好感度奖励」「连签奖励」「签到卡片与背景」「签到问候与 AI 设置」可调整其余参数。支持折叠的面板默认收起这四组。好感度奖励只需设置「每级金币加成（%）」，设为 0 即关闭。升级时，原先关闭等级加成的配置自动转为 0%，原先开启的保留已设比例。升级前请备份配置；回退旧版时请恢复对应备份。
 
 ### 签到卡主题
 
@@ -170,7 +179,7 @@ AstrBot 图片与签到插件，支持 Lolicon / Pixiv 搜图、模型取图、�
 
 在 AstrBot 插件详情页打开「画境拾珍」管理中心，可以查看群排行和趋势、调整成员金币与好感度、管理安全分组、导出和导入签到备份，并在「插件配置」按六组导航或搜索设置。界面支持明暗主题、移动布局和键盘操作。
 
-设置直接显示当前值，只保存改动项；Pixiv Token 和出站代理地址可直接查看、修改或清空后保存。失败保留草稿，不自动重载插件；安全规则在专用页面维护。代理、Token 及客户端配置保存后需重载。管理中心使用访问设备的系统字体，无需下载。没有新增好感度金币加成或签到奖励配置。
+设置直接显示当前值，只保存改动项；Pixiv Token 和出站代理地址可直接查看、修改或清空后保存。失败保留草稿，不自动重载插件；安全规则在专用页面维护。代理、Token 及客户端配置保存后需重载。管理中心使用访问设备的系统字体，无需下载。签到奖励区现可配置基础金币范围、好感度等级金币加成及连签周期奖励。旧版宿主发生同步配置写盘错误时，接口会尝试恢复原文件；此边界仅覆盖单次插件保存失败，不提供跨进程写入保护。
 
 读取设置失败后可重试，已有内容仍可继续编辑。无效数值可通过「定位待修正项」清除搜索并跳到对应字段；极矮窗口下导航和工具条随页面滚动，保持可操作。
 
@@ -244,7 +253,7 @@ OneBot、模型、T2I 和浏览器请求由各自配置管理。容器中的 `12
 | [缓存与去重](docs/project/cache-and-dedupe.md) | 去重范围、缓存与清理 |
 | [项目架构](docs/project/architecture.md) | 模块划分与发送流程 |
 | [T2I 渲染说明](docs/dev/t2i-rendering.md) | 自建服务与渲染排查 |
-| [更新日志](CHANGELOG.md#v390-2026-11-20) | 各版本变化 |
+| [更新日志](CHANGELOG.md#v400-2026-12-10) | 各版本变化 |
 
 ### 依赖
 

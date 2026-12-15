@@ -8,6 +8,7 @@ from datetime import date
 from lunar_python import Solar
 
 from .models import CheckinProfile, CheckinRecord
+from .rules import recorded_streak_event
 from .holiday import OnlineHoliday
 
 MAX_GREETING_LENGTH = 32
@@ -259,7 +260,7 @@ def resolve_checkin_content(
     birthday_label = _clean_plain(birthday_label)
     custom_event_label = _clean_plain(custom_event_label)
     milestone = _milestone(record.total_days_after)
-    streak_event = record.streak_days_after > 0 and record.streak_days_after % 7 == 0
+    streak_event = recorded_streak_event(record)
     built_in = _built_in_event(day)
     workday_label = ""
     if online_holiday and online_holiday.is_off_day and built_in is None:
