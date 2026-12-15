@@ -498,7 +498,7 @@ class CheckinShopMixin:
             if background.pixiv_caption:
                 content.append(Plain(background.pixiv_caption))
             try:
-                delivery_status = await send_once(event, content, context="feature=checkin_refresh")
+                delivery_status = await send_once(event, content, context="feature=checkin_refresh", plugin=self)
             except DeliveryNotSubmitted:
                 raise
             except asyncio.CancelledError:

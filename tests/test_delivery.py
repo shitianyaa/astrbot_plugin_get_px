@@ -9,7 +9,9 @@ from aiocqhttp.exceptions import ActionFailed
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from astrbot_plugin_get_px.pixiv.delivery import DeliveryStatus, send_once, log_delivery_error  # noqa: E402
+from astrbot_plugin_get_px.pixiv.delivery import (  # noqa: E402
+    DeliveryStatus, OneBotDiagnostics, log_delivery_error, send_once,
+)
 
 
 @pytest.mark.parametrize("path", [
@@ -320,3 +322,113 @@ async def test_file_receipt_validation_retains_malformed_ids(tmp_path):
                             ("   ", DeliveryStatus.ACCEPTED), ("123", DeliveryStatus.CONFIRMED)):
         event.bot.call_action.return_value = {"message_id": value}
         assert await send_once(event, [Image.fromFileSystem(str(path))], context="receipt_test") is expected
+
+
+QQ_RECEIPT_TIMEOUT = (
+    "Timeout: NTEvent serviceAndMethod:NodeIKernelMsgService/sendMsg "
+    "ListenerName:NodeIKernelMsgListener/onMsgInfoListUpdate EventRet:{}"
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("framework", [False, True])
+@pytest.mark.parametrize("app,version,warn", [
+    ("NapCat.Onebot", "4.18.38", True),
+    ("NapCat", "v4.18.38", True),
+    ("NapCat.Onebot", "4.18.42", False),
+    ("other", "4.18.38", False),
+])
+async def test_qq_receipt_timeout_diagnoses_without_resubmitting(tmp_path, framework, app, version, warn):
+    from astrbot.api.message_components import Image
+
+    image = tmp_path / "fixture.png"
+    image.write_bytes(b"fixture")
+    error = ActionFailed({"retcode": 1200, "wording": QQ_RECEIPT_TIMEOUT})
+    probes = []
+    done = asyncio.Event()
+
+    async def action(name, **params):
+        if name == "get_version_info":
+            probes.append(params)
+            done.set()
+            return {"app_name": app, "app_version": version, "private": "hidden-value"}
+        raise error
+
+    diagnostics = OneBotDiagnostics()
+    plugin = SimpleNamespace(_cfg_bool=lambda key, default: framework, _onebot_diagnostics=diagnostics)
+    bot = SimpleNamespace(call_action=AsyncMock(side_effect=action))
+    event = SimpleNamespace(
+        bot=bot, get_platform_name=lambda: "aiocqhttp", get_self_id=lambda: "123",
+        get_group_id=lambda: "456", chain_result=list, send=AsyncMock(side_effect=error),
+    )
+    try:
+        with patch("astrbot_plugin_get_px.pixiv.delivery.logger") as log:
+            for _ in range(2):
+                status = await send_once(event, [Image.fromFileSystem(str(image))], context="test", plugin=plugin)
+                assert status is DeliveryStatus.TIMED_OUT
+            await asyncio.wait_for(done.wait(), 1)
+            await asyncio.gather(*diagnostics._tasks)
+            assert probes == [{"self_id": "123"}]
+            sends = [c.args[0] for c in bot.call_action.await_args_list if c.args[0] != "get_version_info"]
+            assert sends == ([] if framework else ["send_group_msg"] * 2)
+            assert event.send.await_count == (2 if framework else 0)
+            for call in event.send.await_args_list:
+                (segment,) = call.args[0]
+                assert isinstance(segment, Image) and Path(segment.path) == image
+            text = " ".join(call.args[0] for call in log.warning.call_args_list)
+            assert "#36" in text and "retry=no" in text
+            assert ("4.18.42" in text) is warn
+            assert "hidden-value" not in text
+    finally:
+        await diagnostics.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply,status", [
+    ({"retcode": 1200, "message": "upload timeout"}, DeliveryStatus.TIMED_OUT),
+    ({"retcode": 1200, "message": "permission rejected"}, DeliveryStatus.UNKNOWN),
+    ({"retcode": 100, "message": QQ_RECEIPT_TIMEOUT}, DeliveryStatus.TIMED_OUT),
+])
+async def test_unrelated_send_error_does_not_probe_version(reply, status):
+    diagnostics = Mock()
+    plugin = SimpleNamespace(_cfg_bool=lambda key, default: True, _onebot_diagnostics=diagnostics)
+    event = SimpleNamespace(
+        get_platform_name=lambda: "aiocqhttp", bot=Mock(),
+        chain_result=list, send=AsyncMock(side_effect=ActionFailed(reply)),
+    )
+    assert await send_once(event, [], context="test", plugin=plugin) is status
+    diagnostics.check_version.assert_not_called()
+    event.send.assert_awaited_once()
+    event.bot.call_action.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_diagnostic_probe_lifecycle_and_per_account_cooldown():
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def query(name, *, self_id):
+        if self_id == "111":
+            raise RuntimeError("hidden-value")
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    bot = SimpleNamespace(call_action=AsyncMock(side_effect=query))
+    diagnostics = OneBotDiagnostics()
+    event = SimpleNamespace(bot=bot, get_self_id=lambda: "111")
+    with patch("astrbot_plugin_get_px.pixiv.delivery.logger") as log:
+        diagnostics.check_version(event)
+        await asyncio.gather(*diagnostics._tasks)
+        assert "hidden-value" not in str(log.mock_calls)
+        diagnostics.check_version(event)
+        event.get_self_id = lambda: "222"
+        diagnostics.check_version(event)
+        await asyncio.wait_for(started.wait(), 1)
+        await diagnostics.close()
+        assert cancelled.is_set()
+        diagnostics.check_version(SimpleNamespace(bot=bot, get_self_id=lambda: "333"))
+        assert bot.call_action.await_count == 2
+        assert not diagnostics._tasks

@@ -345,7 +345,7 @@ class CheckinApplicationMixin:
                 stage = "card_send"
                 submission_cancelled = None
                 try:
-                    delivery_status = await send_once(event, content, context="feature=checkin")
+                    delivery_status = await send_once(event, content, context="feature=checkin", plugin=self)
                 except DeliveryNotSubmitted:
                     raise
                 except asyncio.CancelledError as exc:

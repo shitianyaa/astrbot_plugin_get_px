@@ -56,6 +56,7 @@ from .pixiv import DeliveryMixin, FiltersMixin, SearchMixin
 from .pixiv.client import PixivClient
 from .pixiv.commands import PixivCommandMixin
 from .pixiv.constants import MAX_IMAGE_COUNT
+from .pixiv.delivery import OneBotDiagnostics
 from .pixiv.downloader import ImageDownloader
 from .pixiv.index import ImageIndexStore
 from .pixiv.lolicon import LoliconClient
@@ -97,6 +98,7 @@ class GetPxPlugin(
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context, config)
         self.config = config
+        self._onebot_diagnostics = OneBotDiagnostics()
         self.safety_service = SessionSafetyService(config, log_prefix=LOG_PREFIX)
         self.client: PixivClient | None = None
         self.lolicon_client: LoliconClient | None = None
@@ -303,6 +305,9 @@ class GetPxPlugin(
 
     async def _terminate_resources(self) -> None:
         """执行一次插件资源清理。"""
+        diagnostics = getattr(self, "_onebot_diagnostics", None)
+        if diagnostics is not None:
+            await diagnostics.close()
         image_tools = getattr(self, "image_tools", None)
         if image_tools is not None:
             await image_tools.close()

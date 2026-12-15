@@ -608,6 +608,12 @@
         ],
         "hint": "有代理地址时生效。全部走代理覆盖插件自有的 Pixiv 登录/API/热度、Lolicon API、所有图片及头像下载、一言和节假日请求；第二项仅让 Lolicon API 直连，其返回图片仍走代理。图片反代改写独立保留；OneBot、模型、T2I 和浏览器请求由各自配置管理。"
       },
+      "onebot_use_framework_send": {
+        "description": "OneBot 使用 AstrBot 原生发图",
+        "type": "bool",
+        "default": false,
+        "hint": "兼容模式，仅影响 aiocqhttp 取图、签到与刷新背景。开启后从首次发送就使用框架，不在超时后补发。NapCat 4.18.38 出现回执超时请优先升级协议端。"
+      },
       "request_timeout": {
         "description": "网络请求超时（秒）",
         "type": "float",
