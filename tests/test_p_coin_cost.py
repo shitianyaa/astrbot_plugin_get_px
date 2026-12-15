@@ -421,6 +421,7 @@ def test_retired_transport_config_is_removed_with_save_rollback(save_fails):
 async def test_delivery_state_controls_charge_pending_and_file_lifetime(tmp_path, forward, outcome):
     import asyncio
     from PIL import Image
+    from astrbot.api.message_components import Image as ImageSegment, Nodes
     from astrbot_plugin_get_px.pixiv.downloader import ImageDownloader
     from astrbot_plugin_get_px.pixiv.index import ImageIndexStore
 
@@ -489,6 +490,14 @@ async def test_delivery_state_controls_charge_pending_and_file_lifetime(tmp_path
             # 本测试的 chain_result 返回列表；普通聊天账单为独立文本。
             image, bill = [call.args[0] for call in event.send.await_args_list]
             assert isinstance(image, list) and isinstance(bill, str)
+            if forward:
+                (bundle,) = image
+                assert isinstance(bundle, Nodes)
+                chains = [node.content for node in bundle.nodes]
+            else:
+                chains = [image]
+            for chain, path in zip(chains, paths, strict=True):
+                assert [Path(seg.path) for seg in chain if isinstance(seg, ImageSegment)] == [path]
             harness.checkin_store.spend_coins.assert_awaited_once_with(user_id="10001", cost=20 * count)
         elif outcome in ("confirmed", "empty_receipt", "timed_out", "protocol_timeout"):
             args, params = event.bot.call_action.await_args

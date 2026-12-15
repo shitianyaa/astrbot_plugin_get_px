@@ -372,6 +372,9 @@ async def test_qq_receipt_timeout_diagnoses_without_resubmitting(tmp_path, frame
             sends = [c.args[0] for c in bot.call_action.await_args_list if c.args[0] != "get_version_info"]
             assert sends == ([] if framework else ["send_group_msg"] * 2)
             assert event.send.await_count == (2 if framework else 0)
+            for call in event.send.await_args_list:
+                (segment,) = call.args[0]
+                assert isinstance(segment, Image) and Path(segment.path) == image
             text = " ".join(call.args[0] for call in log.warning.call_args_list)
             assert "#36" in text and "retry=no" in text
             assert ("4.18.42" in text) is warn
