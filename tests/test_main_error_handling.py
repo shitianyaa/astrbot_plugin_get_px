@@ -335,6 +335,30 @@ class Issue24CacheTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await plugin.checkin_store.get_today_record("10001"), record)
                 self.assertEqual(len(selected), 1)
 
+    async def test_framework_mode_routes_daily_card_and_refresh_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin, _ = self.setup_plugin(tmp)
+            plugin.config["runtime"] = {"onebot_use_framework_send": True}
+            plugin._fetch_qq_birthday = AsyncMock(return_value=SimpleNamespace(value=None, definitive=True))
+            event = _FakeEvent(group_id="456")
+            event.bot = SimpleNamespace(call_action=AsyncMock())
+            self.assertEqual(await _collect(plugin._handle_checkin(event)), [])
+            self.assertEqual(len(event.sent), 1)
+            await plugin.checkin_store.update_checkin_member(
+                user_id="10001", coins=500, affection=0, total_days=1, streak_days=1,
+            )
+            source = Path(tmp) / "refresh.png"
+            PILImage.new("RGB", (8, 8)).save(source)
+            plugin._prepare_checkin_background = AsyncMock(return_value=CardBackground(
+                mode="pixiv_daily", source="lolicon:random", illust_id="999999:0",
+                image_path=str(source), title="Refresh",
+            ))
+            plugin.downloader = SimpleNamespace(defer_cleanup=Mock())
+            self.assertEqual(await _collect(plugin._handle_refresh_checkin_background(event)), [])
+            self.assertEqual(len(event.sent), 2)
+            event.bot.call_action.assert_not_awaited()
+            self.assertEqual((await plugin.checkin_store.get_profile("10001")).coins, 400)
+
     async def test_daily_card_file_error_retries_base64_with_diagnostics(self):
         from aiocqhttp.exceptions import ActionFailed
 

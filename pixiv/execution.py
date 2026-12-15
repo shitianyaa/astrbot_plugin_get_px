@@ -582,7 +582,7 @@ class SearchExecution:
         ids = {str(illust["id"]) for illust, *_ in images if illust.get("id")}
         try:
             self.result.submission_started = True
-            status = await send_once(self.event, content, context=context)
+            status = await send_once(self.event, content, context=context, plugin=self.plugin)
         except DeliveryNotSubmitted:
             self.result.submission_started = any(
                 n for state, n in self.result.delivery.items() if state != "failed"

@@ -198,6 +198,7 @@ AstrBot 图片与签到插件，支持 Lolicon / Pixiv 搜图、模型取图、�
 | `forward_threshold` | 仅 aiocqhttp：`0` 始终合并，默认 `1` 表示超过 1 张时合并；模型工具仅自动发送模式使用此值 |
 | `checkin_card_quality_tier` | 签到卡和日历画质：省流量／清晰／极致，默认省流量 |
 | `lolicon_image_proxy_origins` | Lolicon 图片地址无法访问时填写，每行一个 origin |
+| `onebot_use_framework_send` | 默认关闭。开启后 aiocqhttp 取图、签到和刷新背景改由 AstrBot 原生发送 |
 | `network_proxy_url` | 插件出站代理，默认留空直连；如 `http://127.0.0.1:10808`，也支持 SOCKS5 |
 | `network_proxy_mode` | 默认「全部走代理」；可选「Lolicon API 不走代理」，该模式下图片仍走代理 |
 
@@ -217,6 +218,12 @@ AstrBot 图片与签到插件，支持 Lolicon / Pixiv 搜图、模型取图、�
 详见[会话内容安全策略](docs/project/configuration.md#会话内容安全策略)。
 
 ## 常见问题
+
+### QQ 能发文字，但发图约 30 秒后提示超时怎么办？
+
+若日志同时出现 `retcode=1200`、`NodeIKernelMsgService/sendMsg` 和 `onMsgInfoListUpdate` 超时，请优先检查并升级协议端，参见[运行环境](#运行环境)。插件会在后台查询协议端版本；单独的 1200 不会触发查询。
+
+暂时无法升级时，可在「插件配置 → 运行参数」开启「OneBot 使用 AstrBot 原生发图」，保存并重载，选一张新图测试。这会在发送前选择框架链路，底层仍依赖协议端，未验证可解决所有旧版故障。送达状态不明时插件不会自动重发；收费取图超时仍会扣费，请勿连续重复测试。
 
 ### 为什么标签搜不到图，而其他账号能搜到？
 
