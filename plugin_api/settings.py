@@ -63,7 +63,11 @@ def _visible_groups(schema: dict[str, Any]) -> dict[str, dict[str, Any]]:
         if spec.get("invisible"):
             continue
         if key in CHECKIN_SECTIONS:
-            fields.update(spec["items"])
+            fields.update(
+                (child, field)
+                for child, field in spec["items"].items()
+                if not field.get("invisible")
+            )
         else:
             fields[key] = spec
     groups["checkin_basic"] = {**basic, "items": fields}
@@ -82,6 +86,8 @@ def migrate_checkin_sections(config: Any) -> None:
     for section in CHECKIN_SECTIONS:
         current = basic.get(section, {})
         for key, spec in specs[section]["items"].items():
+            if spec.get("invisible"):
+                continue
             # 隐藏字段默认值固定为迁移前的默认值，非默认旧值才需要转移。
             legacy_default = specs[key]["default"]
             if key not in basic or basic[key] == legacy_default:
@@ -89,6 +95,17 @@ def migrate_checkin_sections(config: Any) -> None:
             if current.get(key, spec["default"]) == spec["default"]:
                 changes.setdefault(section, dict(current))[key] = basic[key]
             changes[key] = deepcopy(legacy_default)
+
+    # 宿主在初始化前会裁剪未声明的字段。两代开关仅供迁移，不参与结算。
+    # 先迁移百分比，再处理旧版显式关闭；同次复位旧值，避免下次覆盖用户新设置。
+    switch = "checkin_affection_bonus_enabled"
+    affection = basic.get("affection", {})
+    if basic.get(switch) is False or affection.get(switch) is False:
+        section = changes.setdefault("affection", dict(affection))
+        section["checkin_affection_bonus_step_percent"] = 0
+        section[switch] = True
+        changes[switch] = True
+
     if changes:
         _persist_settings(config, {"checkin_basic": changes})
         logger.info(f"{LOG_PREFIX} 签到配置分组迁移完成")

@@ -172,7 +172,6 @@ def test_checkin_section_schema_and_conditions():
 def test_reward_settings_upgrade_then_partial_edit_and_reload(tmp_path, monkeypatch):
     path = tmp_path / "plugin.json"
     old = {
-        "checkin_affection_bonus_enabled": False,
         "checkin_affection_bonus_step_percent": 12,
         "checkin_streak_step_days": 3,
         "checkin_streak_coin_bonus": 0,
@@ -187,9 +186,8 @@ def test_reward_settings_upgrade_then_partial_edit_and_reload(tmp_path, monkeypa
     migrate_checkin_sections(config)
     assert all(plugin._cfg_get(k) == v for k, v in old.items())
     settings = plugin._checkin_reward_settings()
-    assert not settings.affection_bonus_enabled and settings.streak_coin_bonus == 0
+    assert settings.affection_bonus_step_percent == 12 and settings.streak_coin_bonus == 0
     patch = {"checkin_basic": {
-        "checkin_affection_bonus_enabled": True,
         "checkin_streak_step_days": 7,
         "checkin_coin_min": 60,
     }}
@@ -230,3 +228,39 @@ def test_checkin_migration_failure_rolls_back_and_retries(tmp_path, monkeypatch)
     migrate_checkin_sections(config)
     assert basic["streak"]["checkin_streak_step_days"] == 3
     assert basic["streak"]["checkin_streak_coin_bonus"] == 22
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["original", "grouped"])
+@pytest.mark.parametrize(("enabled", "rate", "expected"), [
+    (False, 12, 0), (False, 5, 0), (True, 0, 0), (True, 12, 12),
+])
+def test_retired_level_switch_migrates_only_once(tmp_path, nested, enabled, rate, expected):
+    switch = "checkin_affection_bonus_enabled"
+    percent = "checkin_affection_bonus_step_percent"
+    old = {switch: enabled, percent: rate}
+    basic = {"affection": old} if nested else old
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"checkin_basic": basic}), encoding="utf-8")
+    plugin = object.__new__(GetPxPlugin)
+
+    def reload_config():
+        plugin.config = AstrBotConfig(config_path=str(path), schema=deepcopy(SCHEMA))
+        migrate_checkin_sections(plugin.config)
+        return plugin._checkin_reward_settings().affection_bonus_step_percent
+
+    assert reload_config() == expected
+    assert reload_config() == expected
+    specs = SCHEMA["checkin_basic"]["items"]["affection"]["items"]
+    assert [key for key, spec in specs.items() if not spec.get("invisible")] == [percent]
+    assert "condition" not in specs[percent]
+    fields = {
+        field["key"]: field for group in settings_snapshot(plugin)["groups"]
+        for field in group["fields"]
+    }
+    assert switch not in fields
+    assert fields[percent]["value"] == expected
+    with pytest.raises(ValueError):
+        save_settings(plugin, {"checkin_basic": {switch: False}})
+    for new_rate in (8, 0, 5):
+        save_settings(plugin, {"checkin_basic": {percent: new_rate}})
+        assert reload_config() == new_rate

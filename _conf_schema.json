@@ -241,10 +241,9 @@
         "collapsed": true,
         "items": {
           "checkin_affection_bonus_enabled": {
-            "description": "启用好感度等级加成",
             "type": "bool",
             "default": true,
-            "hint": "按签到前等级计算；关闭不影响基础和连签奖励。"
+            "invisible": true
           },
           "checkin_affection_bonus_step_percent": {
             "description": "每级金币加成（%）",
@@ -255,10 +254,7 @@
               "max": 25,
               "step": 1
             },
-            "hint": "按基础与连签金币之和计算，向下取整。每级 5% 时，熟悉至挚友加 5%–20%；设为 0 关闭。",
-            "condition": {
-              "checkin_affection_bonus_enabled": true
-            }
+            "hint": "设为 0 关闭等级加成。默认每级 5%，按签到前等级和基础、连签金币之和计算，向下取整。"
           }
         }
       },

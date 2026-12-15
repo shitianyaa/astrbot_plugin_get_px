@@ -770,7 +770,6 @@ class GetPxPlugin(
         raw = {
             field: self._cfg_get(key, getattr(defaults, field))
             for key, field in (
-                ("checkin_affection_bonus_enabled", "affection_bonus_enabled"),
                 ("checkin_affection_bonus_step_percent", "affection_bonus_step_percent"),
                 ("checkin_coin_min", "coin_min"),
                 ("checkin_coin_max", "coin_max"),

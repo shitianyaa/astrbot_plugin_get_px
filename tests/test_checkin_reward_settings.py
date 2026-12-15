@@ -143,7 +143,6 @@ def test_preview_custom_ranges_are_seeded_and_do_not_change_base_affection(
         settings = CheckinRewardSettings(
             coin_min=coin_min,
             coin_max=coin_max,
-            affection_bonus_enabled=False,
             affection_bonus_step_percent=0,
         )
         for user_id, date_key in (
@@ -190,7 +189,6 @@ async def test_store_and_preview_share_custom_reward_and_duplicate_ignores_polic
         command_module, "daily_base_reward", lambda _user, _date: (81, 0.55)
     )
     settings = CheckinRewardSettings(
-        affection_bonus_enabled=True,
         affection_bonus_step_percent=20,
         coin_min=81,
         coin_max=81,
@@ -265,7 +263,6 @@ def test_direct_policy_strict_validation_and_native_config_normalization():
         {"coin_min": -1},
         {"coin_max": 10001},
         {"coin_min": 101, "coin_max": 100},
-        {"affection_bonus_enabled": 1},
         {"affection_bonus_step_percent": True},
         {"affection_bonus_step_percent": 26},
         {"streak_step_days": 0},
@@ -284,20 +281,17 @@ def test_direct_policy_strict_validation_and_native_config_normalization():
         {
             "coin_min": 101,
             "coin_max": 100,
-            "affection_bonus_enabled": 1,
             "affection_bonus_step_percent": 30,
             "streak_step_days": True,
             "streak_affection_bonus": 0.001,
         }
     )
     assert normalized.coin_min == 50 and normalized.coin_max == 100
-    assert normalized.affection_bonus_enabled is True
     assert normalized.affection_bonus_step_percent == 5
     assert normalized.streak_step_days == 7
     assert normalized.streak_affection_bonus == 0.10
     assert {issue.split(":", 1)[0] for issue in issues} >= {
         "coin_min/coin_max",
-        "affection_bonus_enabled",
         "affection_bonus_step_percent",
         "streak_step_days",
         "streak_affection_bonus",
@@ -305,7 +299,7 @@ def test_direct_policy_strict_validation_and_native_config_normalization():
 
 
 def test_streak_milestone_requires_real_streak_component_increase():
-    base = dict(affection_bonus_enabled=False, affection_bonus_step_percent=0,
+    base = dict(affection_bonus_step_percent=0,
                 streak_step_days=3, streak_coin_bonus=7, streak_coin_bonus_max=10,
                 streak_affection_bonus=0.15, streak_affection_bonus_max=0.20)
     policy = CheckinRewardSettings(**base)
@@ -360,7 +354,7 @@ def test_affection_coin_bonus_uses_exact_preaward_thresholds(affection, steps):
         user_id="u", date_key="2026-01-07", base_coins=80,
         base_affection=0.5, streak_days=7, affection=affection,
         boost_active=True,
-        reward_settings=CheckinRewardSettings(affection_bonus_enabled=False),
+        reward_settings=CheckinRewardSettings(affection_bonus_step_percent=0),
     )
     assert disabled.coins_reward == 90 and disabled.affection_reward == 1.2
     maximum = calculate_checkin_reward(
@@ -405,8 +399,8 @@ async def test_actual_store_uses_preaward_affection_then_next_day_level(monkeypa
 @pytest.mark.asyncio
 @pytest.mark.parametrize("config", [
     {},
-    {"checkin_affection_bonus_enabled": False,
-     "checkin_affection_bonus_step_percent": 12,
+    {"checkin_affection_bonus_step_percent": 0},
+    {"checkin_affection_bonus_step_percent": 12,
      "checkin_coin_min": 8, "checkin_coin_max": 13,
      "checkin_streak_step_days": 3,
      "checkin_streak_coin_bonus": 2,
@@ -428,7 +422,6 @@ async def test_actual_handler_passes_grouped_reward_policy(config):
         assert output == ["captured"]
         policy = plugin.checkin_store.received_reward_settings
         expected = CheckinRewardSettings(
-            affection_bonus_enabled=config.get("checkin_affection_bonus_enabled", True),
             affection_bonus_step_percent=config.get("checkin_affection_bonus_step_percent", 5),
             coin_min=config.get("checkin_coin_min", 50),
             coin_max=config.get("checkin_coin_max", 100),
@@ -463,7 +456,7 @@ async def test_falsey_direct_policies_reject_and_rollback(policy):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("field", "value"),
-    [("affection_bonus_enabled", 1), ("affection_bonus_step_percent", -1),
+    [("affection_bonus_step_percent", True), ("affection_bonus_step_percent", -1),
      ("affection_bonus_step_percent", 26), ("affection_bonus_step_percent", 10**5000),
      ("streak_affection_bonus", 10**5000)],
     ids=["bool", "percent-negative", "percent-high", "percent-huge", "affection-huge"],
@@ -511,7 +504,7 @@ async def test_saved_custom_milestone_survives_policy_refresh_and_snapshot(monke
         record_store_module, "_daily_base_reward", lambda _user, _date: (81, 0.55)
     )
     settings = CheckinRewardSettings(
-        affection_bonus_enabled=False, affection_bonus_step_percent=0,
+        affection_bonus_step_percent=0,
         streak_step_days=3, streak_coin_bonus=7, streak_coin_bonus_max=10,
         streak_affection_bonus=0.15, streak_affection_bonus_max=0.20,
     )
@@ -559,7 +552,7 @@ async def test_saved_custom_milestone_survives_policy_refresh_and_snapshot(monke
         assert restored == saved
         assert restored.note == saved.note and restored.event_key == saved.event_key
         changed_policy = CheckinRewardSettings(
-            affection_bonus_enabled=False, affection_bonus_step_percent=0,
+            affection_bonus_step_percent=0,
             streak_step_days=365, streak_coin_bonus=0, streak_coin_bonus_max=0,
             streak_affection_bonus=0, streak_affection_bonus_max=0,
         )

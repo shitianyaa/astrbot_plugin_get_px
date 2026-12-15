@@ -27,7 +27,6 @@ from .models import (
 
 @dataclass(frozen=True)
 class CheckinRewardSettings:
-    affection_bonus_enabled: bool = True
     affection_bonus_step_percent: int = 5
     coin_min: int = BASE_COIN_MIN
     coin_max: int = BASE_COIN_MAX
@@ -57,7 +56,6 @@ class CheckinRewardCalculation:
 
 
 _REWARD_FIELD_RULES = {
-    "affection_bonus_enabled": ("bool", 0, 1, None),
     "affection_bonus_step_percent": ("int", 0, 25, None),
     "coin_min": ("int", 0, 10000, None),
     "coin_max": ("int", 0, 10000, None),
@@ -68,7 +66,6 @@ _REWARD_FIELD_RULES = {
     "streak_affection_bonus_max": ("float", 0, 1000, 0.01),
 }
 _REWARD_DEFAULTS = {
-    "affection_bonus_enabled": True,
     "affection_bonus_step_percent": 5,
     "coin_min": BASE_COIN_MIN,
     "coin_max": BASE_COIN_MAX,
@@ -82,8 +79,6 @@ _REWARD_DEFAULTS = {
 
 def _field_error(name: str, value: object) -> str | None:
     kind, minimum, maximum, step = _REWARD_FIELD_RULES[name]
-    if kind == "bool":
-        return None if type(value) is bool else "type"
     if kind == "int":
         if type(value) is not int:
             return "type"
@@ -146,10 +141,7 @@ def normalize_reward_settings(
     return CheckinRewardSettings(**values), tuple(issues)
 
 
-LEGACY_REWARD_SETTINGS = CheckinRewardSettings(
-    affection_bonus_enabled=False,
-    affection_bonus_step_percent=0,
-)
+LEGACY_REWARD_SETTINGS = CheckinRewardSettings(affection_bonus_step_percent=0)
 
 
 def affection_level(value: float) -> dict[str, Any]:
@@ -268,11 +260,7 @@ def calculate_checkin_reward(
         "挚友": 4,
     }.get(affection_level(affection)["name"], 0)
     # 等级只决定百分比；对基础与连签金币之和一次取整，不叠加固定等级奖金。
-    level_percent = (
-        level_steps * settings.affection_bonus_step_percent
-        if settings.affection_bonus_enabled
-        else 0
-    )
+    level_percent = level_steps * settings.affection_bonus_step_percent
     subtotal = base_coins + streak_coins
     affection_coins = subtotal * level_percent // 100
     coins_reward = subtotal + affection_coins
