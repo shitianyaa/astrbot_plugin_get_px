@@ -142,7 +142,7 @@ Pages 后端规则写入配置；`image_index.sqlite3` 仅为黑名单保存辅�
 
 `send_once()` 在 aiocqhttp 且事件存在 bot 时默认直接调用已有客户端的 call_action()，不另建连接。单图调用 send_group_msg/send_private_msg，合并转发调用 send_group_forward_msg/send_private_forward_msg，保留 self_id 路由。默认 file URI；构建或提交明确报文件／路径不存在（含 llbot 的“路径不存在”）、权限不足、ENOENT/copyfile 等读取问题时，记录本次异常和 file → base64 切换，再重建同一消息尝试一次。第二次失败也独立记录；发送超时优先分类，绝不触发换编码。其他平台继续使用框架链路。
 
-开启 `runtime.onebot_use_framework_send` 后，指令、模型、签到卡和付费刷新在提交前选择 `event.send()`，由 AstrBot 负责编码及路由。不先提交直连请求，也不在框架报错后改走直连。该模式不等于协议端已修复。
+开启 `runtime.onebot_use_framework_send` 后，指令、模型、签到卡和付费刷新在提交前选择 `event.send()`，先在构建阶段将图片（含合并转发节点内的图片）转为内存中的 base64 组件，再交给 AstrBot 路由。读取失败返回 `FAILED`，提交前取消抛出 `DeliveryNotSubmitted`，由调用方释放未提交占用。进入 `event.send()` 后的异常仍按超时或送达未知处理。不先提交直连请求，也不在框架报错后改走直连。该模式不等于协议端已修复。
 
 仅当 aiocqhttp 发送被判定超时、回包码为 1200 且诊断同时匹配 `NodeIKernelMsgService/sendMsg` 和 `onMsgInfoListUpdate`，才提示检查协议端。存在 self_id 时按客户端及账号在后台调用 `get_version_info`（2 秒超时，同一路由 10 分钟内至多一次）；识别到 NapCat 4.18.38 时提示已报告的升级案例。查询不发送图片、不记录完整回包、不参与扣费或送达判断；卸载时取消未完成的诊断。
 

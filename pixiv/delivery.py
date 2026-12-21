@@ -5,6 +5,7 @@ import json
 import os
 import re
 import time
+from copy import deepcopy
 from enum import Enum
 from pathlib import Path
 
@@ -22,6 +23,20 @@ class DeliveryStatus(Enum):
 
 class DeliveryNotSubmitted(asyncio.CancelledError):
     """消息尚未提交时取消；调用方应释放图片占用并继续传播取消。"""
+
+
+async def _prepare_native_images(content: list) -> None:
+    """原地替换消息副本中的图片，保留合并转发节点的其他属性。"""
+    for index, item in enumerate(content):
+        if isinstance(item, Image):
+            encoded = await item.convert_to_base64()
+            if not encoded:
+                raise ValueError("OneBot 图片内容为空")
+            content[index] = Image.fromBase64(encoded)
+        elif isinstance(item, Node):
+            await _prepare_native_images(item.content)
+        elif isinstance(item, Nodes):
+            await _prepare_native_images(item.nodes)
 
 
 async def _onebot_segments(content: list, transport: str) -> list[dict]:
@@ -266,6 +281,10 @@ async def send_once(event, content: list, *, context: str, plugin=None) -> Deliv
             if direct:
                 action, params = await _onebot_request(event, content, transport)
             else:
+                # 原生适配器在 send 内才读图，先固定载荷才能区分构建失败与送达未知。
+                if onebot:
+                    content = deepcopy(content)
+                    await _prepare_native_images(content)
                 message = event.chain_result(content)
         except asyncio.CancelledError as exc:
             raise DeliveryNotSubmitted() from exc

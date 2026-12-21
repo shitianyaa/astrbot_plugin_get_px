@@ -1,4 +1,5 @@
 import asyncio
+import base64
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -331,6 +332,53 @@ QQ_RECEIPT_TIMEOUT = (
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("forward", [False, True])
+async def test_native_missing_image_fails_before_submission(tmp_path, forward):
+    from astrbot.api.message_components import Image, Node, Nodes
+
+    image = Image.fromFileSystem(str(tmp_path / "missing.png"))
+    content = [image]
+    if forward:
+        content = [Nodes([Node(content=[Image.fromBytes(b"first")]), Node(content=[image])])]
+    event = SimpleNamespace(
+        bot=AsyncMock(), get_platform_name=lambda: "aiocqhttp",
+        chain_result=Mock(side_effect=list), send=AsyncMock(),
+    )
+    plugin = SimpleNamespace(_cfg_bool=lambda key, default: True)
+    assert await send_once(event, content, context="test", plugin=plugin) is DeliveryStatus.FAILED
+    event.chain_result.assert_not_called()
+    event.send.assert_not_awaited()
+    event.bot.call_action.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_native_send_error_after_preparation_stays_unknown(tmp_path):
+    from astrbot.api.message_components import Image, Node, Nodes, Plain
+
+    path = tmp_path / "test.png"
+    path.write_bytes(b"first")
+    node = Node(name="Pixiv", uin="123", content=[Plain("title"), Image.fromFileSystem(str(path))])
+    original = Nodes([node])
+
+    async def send(chain):
+        path.unlink()
+        raise FileNotFoundError("after submission")
+
+    event = SimpleNamespace(
+        bot=AsyncMock(), get_platform_name=lambda: "aiocqhttp",
+        chain_result=list, send=AsyncMock(side_effect=send),
+    )
+    plugin = SimpleNamespace(_cfg_bool=lambda key, default: True)
+    assert await send_once(event, [original], context="test", plugin=plugin) is DeliveryStatus.UNKNOWN
+    event.send.assert_awaited_once()
+    event.bot.call_action.assert_not_awaited()
+    (prepared,) = event.send.await_args.args[0][0].nodes
+    assert (prepared.name, prepared.uin, prepared.content[0].text) == ("Pixiv", "123", "title")
+    assert base64.b64decode(await prepared.content[1].convert_to_base64()) == b"first"
+    assert Path(original.nodes[0].content[1].path) == path
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("framework", [False, True])
 @pytest.mark.parametrize("app,version,warn", [
     ("NapCat.Onebot", "4.18.38", True),
@@ -374,7 +422,8 @@ async def test_qq_receipt_timeout_diagnoses_without_resubmitting(tmp_path, frame
             assert event.send.await_count == (2 if framework else 0)
             for call in event.send.await_args_list:
                 (segment,) = call.args[0]
-                assert isinstance(segment, Image) and Path(segment.path) == image
+                assert isinstance(segment, Image)
+                assert segment.file == Image.fromBytes(image.read_bytes()).file
             text = " ".join(call.args[0] for call in log.warning.call_args_list)
             assert "#36" in text and "retry=no" in text
             assert ("4.18.42" in text) is warn

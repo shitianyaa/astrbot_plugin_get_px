@@ -129,7 +129,7 @@ Lolicon API 返回作品信息和各档图片 URL，插件筛选后直接下载�
 
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `onebot_use_framework_send` | `bool` | `false` | 开启后 aiocqhttp 的指令和模型发图、签到卡及刷新背景使用 `event.send()`；默认使用插件直连与文件读取失败回退。两种模式超时均不补发 |
+| `onebot_use_framework_send` | `bool` | `false` | 开启后 aiocqhttp 的指令和模型发图、签到卡及刷新背景在读完图片后使用 `event.send()`，读取失败不提交并释放未提交占用；默认使用插件直连与文件读取失败回退。两种模式超时均不补发 |
 | `network_proxy_url` | `string` | 空 | 插件自有请求的出站代理，支持 HTTP／SOCKS5；留空直连，不读取环境代理 |
 | `network_proxy_mode` | `enum` | `全部走代理` | 可选 `Lolicon API 不走代理`，仅豁免元数据 API，图片仍走代理 |
 | `request_timeout` | `float` | `30.0` | 上游查询和单张下载的超时基准，5–120 秒；累计选图预算及框架超时另行约束 |

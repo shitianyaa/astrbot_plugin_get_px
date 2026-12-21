@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import shutil
 import sqlite3
@@ -335,6 +336,42 @@ class Issue24CacheTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await plugin.checkin_store.get_today_record("10001"), record)
                 self.assertEqual(len(selected), 1)
 
+    async def test_framework_card_read_failure_releases_unsubmitted_claim(self):
+        from astrbot.api.message_components import Image
+
+        for refresh in (False, True):
+            with self.subTest(refresh=refresh), tempfile.TemporaryDirectory() as tmp:
+                plugin, _ = self.setup_plugin(tmp)
+                plugin._fetch_qq_birthday = AsyncMock(return_value=SimpleNamespace(value=None, definitive=True))
+                if refresh:
+                    await self.send_card(plugin, "456")
+                    await plugin.checkin_store.update_checkin_member(
+                        user_id="10001", coins=500, affection=0, total_days=1, streak_days=1,
+                    )
+                    plugin._record_checkin_background.reset_mock()
+                    source = Path(tmp) / "new-background.png"
+                    PILImage.new("RGB", (8, 8)).save(source)
+                    plugin._prepare_checkin_background = AsyncMock(return_value=CardBackground(
+                        mode="pixiv_daily", source="lolicon:random", illust_id="999999:0",
+                        image_path=str(source), title="Refresh",
+                    ))
+                    plugin.downloader = SimpleNamespace(defer_cleanup=Mock())
+                plugin.config["runtime"] = {"onebot_use_framework_send": True}
+                event = _FakeEvent(group_id="456")
+                event.bot = SimpleNamespace(call_action=AsyncMock())
+                handler = plugin._handle_refresh_checkin_background if refresh else plugin._handle_checkin
+                with patch.object(Image, "convert_to_base64", side_effect=FileNotFoundError()) as convert:
+                    output = await _collect(handler(event))
+                    convert.assert_awaited_once()
+                self.assertTrue(output)
+                self.assertEqual(event.sent, [])
+                event.bot.call_action.assert_not_awaited()
+                plugin._release_checkin_background_claim.assert_awaited_once()
+                plugin._record_checkin_background.assert_not_awaited()
+                if refresh:
+                    self.assertIn("已保存", output[0])
+                    self.assertEqual((await plugin.checkin_store.get_profile("10001")).coins, 400)
+
     async def test_framework_mode_routes_daily_card_and_refresh_once(self):
         from astrbot.api.message_components import Image
 
@@ -348,7 +385,8 @@ class Issue24CacheTest(unittest.IsolatedAsyncioTestCase):
 
             def sent_card(chain):
                 (card,) = [seg for seg in chain if isinstance(seg, Image)]
-                return Path(card.path).read_bytes()
+                self.assertTrue(card.file.startswith("base64://"))
+                return base64.b64decode(card.file.removeprefix("base64://"), validate=True)
 
             plugin.config["runtime"] = {"onebot_use_framework_send": True}
             plugin._fetch_qq_birthday = AsyncMock(return_value=SimpleNamespace(value=None, definitive=True))
