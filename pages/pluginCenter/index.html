@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light dark" />
     <meta name="theme-color" content="#ffffff" />
-    <meta name="description" content="AstrBot 插件 GetPx 管理中心：群签到排行、成员数值、内容安全、安全分组、签到备份与插件配置。" />
+    <meta name="description" content="AstrBot 插件 GetPx 管理中心：群签到排行、成员数值、内容安全、特别分组、签到备份与插件配置。" />
     <title>GetPx 管理中心</title>
     <link rel="stylesheet" href="./styles.css" />
     <link rel="stylesheet" href="./safety.css" />
@@ -64,7 +64,7 @@
         <button class="tab active" id="tab-ranking" data-view="ranking" type="button" role="tab" aria-selected="true" aria-controls="rankingView" tabindex="0">群排行</button>
         <button class="tab" id="tab-members" data-view="members" type="button" role="tab" aria-selected="false" aria-controls="membersView" tabindex="-1">成员数值</button>
         <button class="tab" id="tab-safety" data-view="safety" type="button" role="tab" aria-selected="false" aria-controls="safetyView" tabindex="-1">内容安全</button>
-        <button class="tab" id="tab-policies" data-view="policies" type="button" role="tab" aria-selected="false" aria-controls="policiesView" tabindex="-1">安全分组</button>
+        <button class="tab" id="tab-policies" data-view="policies" type="button" role="tab" aria-selected="false" aria-controls="policiesView" tabindex="-1">特别分组</button>
         <button class="tab" id="tab-data" data-view="data" type="button" role="tab" aria-selected="false" aria-controls="dataView" tabindex="-1">数据管理</button>
         <button class="tab" id="tab-settings" data-view="settings" type="button" role="tab" aria-selected="false" aria-controls="settingsView" tabindex="-1">插件配置</button>
       </nav>
@@ -224,12 +224,12 @@
         </section>
       </section>
 
-      <!-- 安全分组 -->
+      <!-- 特别分组 -->
       <section id="policiesView" class="view" role="tabpanel" aria-labelledby="tab-policies">
         <div class="view-head">
           <div>
-            <h2 id="policiesTitle">安全分组</h2>
-            <p>一个会话只属于一个分组。全局关键词与作品黑名单始终生效。</p>
+            <h2 id="policiesTitle">特别分组</h2>
+            <p>一个会话只属于一个分组。全局关键词与作品黑名单始终生效；全局签到关闭时分组签到设置不生效。</p>
           </div>
           <button id="policyAddBtn" class="btn btn-primary" type="button">新建分组</button>
         </div>
@@ -246,8 +246,8 @@
         <dialog id="safetyGroupDialog" class="safety-group-dialog" aria-labelledby="safetyGroupTitle">
           <form id="safetyGroupForm">
             <header class="safety-group-header">
-              <h3 id="safetyGroupTitle">安全分组</h3>
-              <p>为关联会话设置分级与附加屏蔽词。</p>
+              <h3 id="safetyGroupTitle">特别分组</h3>
+              <p>为关联会话设置分级、签到开关与附加屏蔽词。</p>
             </header>
             <div class="safety-group-fields">
               <div class="safety-group-field">
@@ -265,6 +265,14 @@
                   <small id="safetyGroupR18Hint">默认关闭；开启后允许混合分级，不保证只返回 R18。</small>
                 </span>
                 <input id="safetyGroupR18" type="checkbox" role="switch" aria-label="允许 R18" aria-describedby="safetyGroupR18Hint" />
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+              <label class="safety-r18-toggle">
+                <span class="safety-r18-copy">
+                  <strong>启用签到功能</strong>
+                  <small id="safetyGroupCheckinHint">默认开启，仅在全局签到开启时生效；关闭后本组会话停用签到与商店且取图免扣金币。</small>
+                </span>
+                <input id="safetyGroupCheckin" type="checkbox" role="switch" aria-label="启用签到功能" aria-describedby="safetyGroupCheckinHint" checked />
                 <span class="switch-track" aria-hidden="true"></span>
               </label>
               <div class="safety-group-field">
@@ -362,7 +370,7 @@
             </div>
             <details class="config-effect-note">
               <summary>保存后何时生效？</summary>
-              <p>Pixiv 令牌、出站代理及模式、图片反代、Lolicon 排除 AI、万象画卷联动与网络超时保存后需重载插件。去重期限为内置规则，不再提供天数设置。全局安全规则与安全分组仍由各自页面维护。</p>
+              <p>Pixiv 令牌、出站代理及模式、图片反代、Lolicon 排除 AI、万象画卷联动与网络超时保存后需重载插件。去重期限为内置规则，不再提供天数设置。全局安全规则与特别分组仍由各自页面维护。</p>
             </details>
           </div>
         </form>

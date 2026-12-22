@@ -1,4 +1,4 @@
-/* 安全分组：卡片、480px 居中编辑弹窗与 R18 开关布局。
+/* 特别分组：卡片、480px 居中编辑弹窗与 R18 / 签到开关布局。
    颜色与开关轨道复用 styles.css 的语义 token，不在此覆盖页面级样式。 */
 
 #policySearch {
@@ -31,6 +31,13 @@
 .safety-group-card:last-child { border-bottom: 0; }
 .safety-group-card strong { overflow-wrap: anywhere; }
 .safety-group-card small { grid-column: 1 / -1; }
+.safety-group-card .safety-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-self: start;
+}
+
 .safety-group-card .safety-rating { justify-self: start; }
 
 .safety-group-card:hover {
@@ -69,6 +76,12 @@
   border-color: var(--warn-border);
   background: var(--warn-soft);
   color: var(--warn);
+}
+
+.safety-rating.muted {
+  border-color: var(--border-strong);
+  background: var(--surface-subtle, transparent);
+  color: var(--text-subtle);
 }
 
 .safety-group-dialog {

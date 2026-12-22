@@ -178,11 +178,13 @@ initialize 获取插件数据目录后，将 `data_dir / "temp"` 注入共享 Im
 
 `main.py` 注册 `/p`、`/pd`、`/pr` 并转交 `pixiv/commands.py`。指令和模型工具均交给 `SearchMixin._execute_search()`，明确 Pixiv 模式由共享入口创建 `CandidateStream`；普通抽图使用 `SourceRequest` 保留选定来源和真实 Pixiv 续页位置，Lolicon 仅有限重抽。作品流、下载、发送和结算共用，模型会话和任务协调继续留在 tools/。
 
-`tools/service.py` 的 `ImageToolService` 统一注册 `get_px_image`、`get_px_context` 及公开查询工具 `get_px_artworks`、`get_px_users`，`skills/get-px-image/SKILL.md` 提供随包调用说明。`main.py` 在初始化后注册工具，卸载时先停用工具、取消并等待在途调用完成结算与清理，再关闭领域资源；生命周期检查覆盖工具解绑。
+`tools/service.py` 的 `ImageToolService` 统一注册取图与查询工具（`get_px_image`、`get_px_context`、`get_px_artworks`、`get_px_users`、`get_px_recent_artworks`）及签到与商店工具（`get_px_checkin_status`、`get_px_checkin_ranking`、`get_px_shop_catalog`、`get_px_checkin`、`get_px_checkin_calendar`），由 `skills/get-px-image/SKILL.md` 与 `skills/get-px-checkin/SKILL.md` 提供随包调用说明。`main.py` 在初始化后注册工具，卸载时先停用工具、取消并等待在途调用完成结算与清理，再关闭领域资源；生命周期检查覆盖工具解绑。
+
+普通发图（`/p`、`/pd`、`/pr`、`get_px_image`，明确排除签到卡、刷新背景和日历）将公开作品摘要写入 `pixiv/recent.py` 的会话内存缓冲（支持 `Reply` 消息 ID 与文本 ID 反查），并由 `get_px_image` 回传 `artworks` 摘要；`author` 模式支持 `seed_artwork`/`seed_page`/`prefer_same_artwork_pages`，优先发送同作品未发页，不足时按原图标签重叠度优先回退同作者其他作品。
 
 `SearchMixin._execute_search()` 是命令与工具的共享入口，按钱包用户ID登记收费取图进行中标记，持有到结算清理结束；同用户跨消息重入直接返回busy，不排队、不占模型名额，免费及其他用户不拦截。异常和取消仍在收尾完成后释放。该入口委托 `SearchExecution.run()` 完成本次请求；`_handle_search()` 只向命令展示结果消息。`SearchExecution` 将数量／余额／安全准备、候选获取、选图下载、消息发送、结算清理分为独立方法，用单次请求对象显式保存文件、去重占用与送达状态，取消后仍等待占用及结算收尾。`SearchResult` 记录下载、各送达状态、结算和中断事实，不暴露图片路径、直链或正常账单。`ImageSelection` 只在工具请求中生效，先筛候选尺寸，再核对下载文件头，大小限制与管理员限制取较小值。普通命令以图源游标选择起始位置，请求内通过 SourceRequest 保留真实 Pixiv 续页位置；公开查询使用独立内存游标，不推进命令游标。
 
-工具从事件取得当前用户和会话，不接受目标会话或安全策略参数；校验完整 UMO 后解析当前命名分组。`get_px_context` 返回 `allow_r18` 和全局 `keyword_match_mode`，不返回屏蔽词、关联会话清单或安全编辑能力；已删除 `builtin_terms_enabled`。查询游标绑定实际规则，规则变化后失效；发送重新解析规则。状态查询不建档、不预留金币，免费时 `balance` 和 `affordable_count` 为 null，不读取钱包。
+工具从事件取得当前用户和会话，不接受目标会话或安全策略参数；校验完整 UMO 后解析当前特别分组。`get_px_context` 返回 `allow_r18`、`checkin_enabled` 和全局 `keyword_match_mode`，不返回屏蔽词、关联会话清单或安全编辑能力；已删除 `builtin_terms_enabled`。查询游标绑定实际规则，规则变化后失效；发送重新解析规则。状态查询不建档、不预留金币，免费时 `balance` 和 `affordable_count` 为 null，不读取钱包。
 
 `tools/requests.py` 通过事件 extra 保存按规范化查询和筛选条件区分的任务结果，同任务执行中或已有提交结果时复用；count及发送方式不产生新的任务。不同任务串行执行，首次发送统一限频准入，已提交／已受理／送达未知的张数共同消耗本消息 max_count 名额。确定未提交的任务可在剩余预算内重试；结果投影和guidance由tools/results.py维护，领域SearchResult仅保存事实。工具选图等待预算来自框架超时，预留一半（最多 30 秒）给发送、结算及清理，首轮取源也受限；命令沿用原预算。发送后的结算和清理受 shield 保护，重复取消仍等待收尾；正常返回、受理、超时沿用既有收费规则，未知送达不补发。正常工具账单只记日志，配置上限截断、余额不足缩减或跨低余额阈值时返回提醒。
 

@@ -22,6 +22,7 @@ class SearchResult:
     submission_started: bool = False
     running: bool = True
     targets: list[dict] = field(default_factory=list)
+    artworks: list[dict] = field(default_factory=list)
 
     def record_delivery(self, status: DeliveryStatus, count: int) -> None:
         self.delivery[status.value] = self.delivery.get(status.value, 0) + count

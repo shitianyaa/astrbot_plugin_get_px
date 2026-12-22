@@ -7,16 +7,26 @@ import math
 import time
 
 from astrbot.api import logger
+from ..checkin.application import checkin_enabled_for_event
+from ..checkin.store import CheckinStore
 from ..group_safety import normalize_session
 
+from ..pixiv.catalog import CandidateStream, artwork_record
 from ..pixiv.constants import MAX_IMAGE_COUNT
 from ..pixiv.selection import ImageSelection, SELECTION_PARAMETERS
 from ..pixiv.query import ArtworkQuery, QUERY_KEYS, MODES, QueryError
 from ..pixiv.discovery import DiscoveryService
+from .checkin_tools import (
+    GetPxCheckinCalendarTool,
+    GetPxCheckinRankingTool,
+    GetPxCheckinStatusTool,
+    GetPxCheckinTool,
+    GetPxShopCatalogTool,
+)
 from .definitions import MAX_TOOL_TAG_LENGTH
 from .requests import EventRequests
 from .images import GetPxImageTool, GetPxContextTool
-from .discovery import GetPxArtworksTool, GetPxUsersTool
+from .discovery import GetPxArtworksTool, GetPxRecentArtworksTool, GetPxUsersTool
 
 
 class ImageToolService:
@@ -39,6 +49,12 @@ class ImageToolService:
             GetPxContextTool(self),
             GetPxArtworksTool(self),
             GetPxUsersTool(self),
+            GetPxRecentArtworksTool(self),
+            GetPxCheckinStatusTool(self),
+            GetPxCheckinRankingTool(self),
+            GetPxShopCatalogTool(self),
+            GetPxCheckinTool(self),
+            GetPxCheckinCalendarTool(self),
         ]
         self.plugin.context.add_llm_tools(*self.tools)
         # 旧框架 add_llm_tools 的归属解析不完整，显式指向已注册入口模块。
@@ -239,7 +255,8 @@ class ImageToolService:
         try:
             policy = await self.plugin._content_safety_policy(event)
             cost = self.plugin._p_unit_cost()
-            charging = cost > 0 and self.plugin._cfg_bool("checkin_enabled", True)
+            checkin_on, _ = await checkin_enabled_for_event(self.plugin, event)
+            charging = cost > 0 and checkin_on
             coins = None
             if charging:
                 wallet = self.plugin.checkin_store
@@ -250,6 +267,7 @@ class ImageToolService:
             return {
                 "balance": coins,
                 "charging": charging,
+                "checkin_enabled": checkin_on,
                 "unit_cost": cost if charging else 0,
                 "affordable_count": coins // cost if charging else None,
                 "max_count": self.plugin._cfg_int("max_count", 5, 1, MAX_IMAGE_COUNT),
@@ -281,6 +299,248 @@ class ImageToolService:
                     if charging
                     else "当前取图免费，不读取余额、不按金币限制数量；无需核对金币即可调用取图工具，仍受数量、频率与内容安全限制。"
                 ),
+            }
+        finally:
+            self._calls.discard(task)
+
+    async def recent_artworks(self, context, args):
+        if not set(args).issubset({"limit"}):
+            return {
+                "status": "invalid_request",
+                "matched_by": "none",
+                "artworks": [],
+                "message": "仅支持 limit 参数。",
+            }
+        limit = args.get("limit", 5)
+        if type(limit) is not int or not 1 <= limit <= 10:
+            return {
+                "status": "invalid_request",
+                "matched_by": "none",
+                "artworks": [],
+                "message": "limit 必须为 1 至 10 的整数。",
+            }
+        event = self._event(context)
+        normalize_session(event.unified_msg_origin)
+        task = asyncio.current_task()
+        self._calls.add(task)
+        try:
+            store = getattr(self.plugin, "recent_artworks", None)
+            if store is None:
+                return {
+                    "status": "empty",
+                    "matched_by": "none",
+                    "artworks": [],
+                    "message": "当前会话暂无最近普通发图记录。",
+                }
+            resolved = store.resolve_for_event(event, limit=limit)
+            artworks = []
+            policy = None
+            filter_stream = None
+            for item in resolved["artworks"]:
+                if item.pop("needs_detail", False):
+                    if getattr(self.plugin, "client", None) is None and hasattr(self.plugin, "_init_client"):
+                        self.plugin._init_client()
+                    client = getattr(self.plugin, "client", None)
+                    if client is not None:
+                        try:
+                            detail = await client.public_detail(int(item["id"]))
+                        except Exception as exc:
+                            logger.warning(
+                                f"[GetPx] 引用作品补查详情失败: error_type={type(exc).__name__}"
+                            )
+                            detail = None
+                        if detail is not None:
+                            if policy is None:
+                                policy = await self.plugin._content_safety_policy(event)
+                            if filter_stream is None:
+                                filter_stream = CandidateStream(
+                                    self.plugin, event, ArtworkQuery(), policy
+                                )
+                            allowed = await filter_stream.filter([detail], dimensions=False)
+                            if not allowed:
+                                continue
+                            rec = artwork_record(detail)
+                            item.update(
+                                {
+                                    "title": rec["title"],
+                                    "author": {
+                                        "id": rec["author"]["id"],
+                                        "name": rec["author"]["name"],
+                                    },
+                                    "tags": rec["tags"][:12],
+                                    "source": "pixiv",
+                                }
+                            )
+                            if "page_count" in rec:
+                                item["page_count"] = rec["page_count"]
+                item["index"] = len(artworks) + 1
+                artworks.append(item)
+            return {
+                "status": "ok" if artworks else "empty",
+                "matched_by": resolved["matched_by"] if artworks else "none",
+                "artworks": artworks,
+                "message": "" if artworks else "未找到可关联的普通发图记录（不包含签到卡，也不支持识别外部图片）。",
+            }
+        finally:
+            self._calls.discard(task)
+
+    async def checkin_status(self, context, args):
+        if args:
+            return {"status": "invalid_request", "message": "签到状态查询不接受参数。"}
+        event = self._event(context)
+        normalize_session(event.unified_msg_origin)
+        task = asyncio.current_task()
+        self._calls.add(task)
+        try:
+            return await self.plugin._get_checkin_status_payload(event)
+        finally:
+            self._calls.discard(task)
+
+    async def checkin_ranking(self, context, args):
+        if not set(args).issubset({"ranking_type", "limit"}):
+            return {"status": "invalid_request", "message": "仅支持 ranking_type 和 limit 参数。"}
+        ranking_type = args.get("ranking_type", "today")
+        limit = args.get("limit", 10)
+        if not isinstance(ranking_type, str) or ranking_type not in ("today", "month", "streak", "total"):
+            return {"status": "invalid_request", "message": "ranking_type 仅支持 today、month、streak、total。"}
+        if type(limit) is not int or not 1 <= limit <= 20:
+            return {"status": "invalid_request", "message": "limit 必须为 1 至 20 的整数。"}
+        event = self._event(context)
+        normalize_session(event.unified_msg_origin)
+        task = asyncio.current_task()
+        self._calls.add(task)
+        try:
+            return await self.plugin._get_checkin_ranking_payload(
+                event, ranking_type=ranking_type, limit=limit
+            )
+        finally:
+            self._calls.discard(task)
+
+    async def shop_catalog(self, context, args):
+        if args:
+            return {"status": "invalid_request", "message": "商店目录查询不接受参数。"}
+        event = self._event(context)
+        normalize_session(event.unified_msg_origin)
+        task = asyncio.current_task()
+        self._calls.add(task)
+        try:
+            return await self.plugin._get_shop_catalog_payload(event)
+        finally:
+            self._calls.discard(task)
+
+    @staticmethod
+    def _extract_result_texts(outputs: list) -> list[str]:
+        texts = []
+        for out in outputs:
+            chain = getattr(out, "chain", None)
+            if isinstance(chain, (list, tuple)):
+                parts = [
+                    str(getattr(seg, "text", "") or "").strip()
+                    for seg in chain
+                    if getattr(seg, "text", None)
+                ]
+                joined = "\n".join(p for p in parts if p)
+                if joined:
+                    texts.append(joined)
+        return texts
+
+    @staticmethod
+    def _get_event_flag(event, key: str) -> bool:
+        getter = getattr(event, "get_extra", None)
+        if callable(getter):
+            return bool(getter(key))
+        return bool(getattr(event, f"_{key}", False))
+
+    @staticmethod
+    def _set_event_flag(event, key: str) -> None:
+        setter = getattr(event, "set_extra", None)
+        if callable(setter):
+            setter(key, True)
+            return
+        setattr(event, f"_{key}", True)
+
+    async def do_checkin(self, context, args):
+        if args:
+            return {"status": "invalid_request", "message": "签到工具不接受参数。"}
+        event = self._event(context)
+        normalize_session(event.unified_msg_origin)
+        enabled, reason = await checkin_enabled_for_event(self.plugin, event)
+        if not enabled:
+            return {"status": "disabled", "enabled": False, "message": reason}
+        guard_key = "get_px_tool_checkin_ran"
+        if self._get_event_flag(event, guard_key):
+            return {
+                "status": "duplicate_call",
+                "message": "本条消息已执行过签到，请勿重复调用。",
+            }
+        self._set_event_flag(event, guard_key)
+        task = asyncio.current_task()
+        self._calls.add(task)
+        try:
+            outputs = [item async for item in self.plugin._handle_checkin(event)]
+            texts = self._extract_result_texts(outputs)
+            status_payload = await self.plugin._get_checkin_status_payload(event)
+            summary = {
+                "signed_today": status_payload.get("signed_today"),
+                "total_days": status_payload.get("total_days"),
+                "streak_days": status_payload.get("streak_days"),
+                "coins": status_payload.get("coins"),
+                "relationship_level": status_payload.get("relationship_level"),
+            }
+            if texts:
+                joined = "\n".join(texts)
+                failed_markers = ("签到数据尚未初始化", "无法识别用户 ID", "签到失败")
+                is_error = any(marker in joined for marker in failed_markers) or (
+                    status_payload.get("status") != "ok"
+                    or not status_payload.get("signed_today")
+                )
+                if is_error:
+                    return {"status": "error", "message": joined}
+                return {
+                    "status": "completed_with_notice",
+                    "message": joined,
+                    "summary": summary,
+                }
+            return {
+                "status": "ok",
+                "message": "已完成每日签到流程并发送签到卡。",
+                "summary": summary,
+            }
+        finally:
+            self._calls.discard(task)
+
+    async def checkin_calendar(self, context, args):
+        if not set(args).issubset({"month"}):
+            return {"status": "invalid_request", "message": "签到日历工具仅支持可选参数 month。"}
+        month = args.get("month", "")
+        if not isinstance(month, str):
+            return {"status": "invalid_request", "message": "month 必须为 YYYY-MM 字符串。"}
+        event = self._event(context)
+        normalize_session(event.unified_msg_origin)
+        enabled, reason = await checkin_enabled_for_event(self.plugin, event)
+        if not enabled:
+            return {"status": "disabled", "enabled": False, "message": reason}
+        normalized_month = month.strip() or CheckinStore.today_key()[:7]
+        guard_key = f"get_px_tool_calendar_ran:{normalized_month}"
+        if self._get_event_flag(event, guard_key):
+            return {
+                "status": "duplicate_call",
+                "message": "本条消息已发送过该月签到日历，请勿重复调用。",
+            }
+        self._set_event_flag(event, guard_key)
+        task = asyncio.current_task()
+        self._calls.add(task)
+        try:
+            outputs = [
+                item async for item in self.plugin._handle_checkin_calendar(event, month)
+            ]
+            texts = self._extract_result_texts(outputs)
+            if texts:
+                return {"status": "error", "message": "\n".join(texts)}
+            return {
+                "status": "ok",
+                "month": normalized_month,
+                "message": "已生成并发送签到日历图。",
             }
         finally:
             self._calls.discard(task)

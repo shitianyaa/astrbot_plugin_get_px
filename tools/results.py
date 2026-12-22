@@ -38,6 +38,8 @@ def image_summary(result) -> dict:
     }
     if result.targets:
         summary["targets"] = [dict(target) for target in result.targets]
+    if getattr(result, "artworks", None):
+        summary["artworks"] = [dict(artwork) for artwork in result.artworks]
     if result.retry_allowed:
         summary["guidance"] += (
             "本任务未提交图片，可在原需求内调整条件或重试；遵守本消息总预算。"

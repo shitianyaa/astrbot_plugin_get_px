@@ -8,6 +8,8 @@ test('draft edits do not mutate saved rules and R18 is opt-in', () => {
   draft.sessions.push('bot:FriendMessage:2');
   draft.custom_terms.push('女仆');
   assert.equal(draft.allow_r18, false);
+  assert.equal(draft.checkin_enabled, true);
+  assert.equal(createGroupDraft({ ...saved, checkin_enabled: false }).checkin_enabled, false);
   assert.deepEqual(saved.sessions, ['bot:GroupMessage:1']);
   assert.deepEqual(saved.custom_terms, ['猫耳']);
   assert.deepEqual(splitLines(' 猫耳 \n\n猫耳\n女仆\r\n'), ['猫耳', '女仆']);

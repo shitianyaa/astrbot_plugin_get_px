@@ -8,8 +8,10 @@ from astrbot.api import FunctionTool
 
 from .definitions import (
     ARTWORKS_DESCRIPTION,
+    RECENT_ARTWORKS_DESCRIPTION,
     USERS_DESCRIPTION,
     artwork_parameters,
+    recent_artworks_parameters,
     user_parameters,
 )
 
@@ -46,3 +48,25 @@ class GetPxUsersTool(PublicQueryTool):
             parameters=user_parameters(),
         )
         self.service, self.kind = service, "users"
+
+
+class GetPxRecentArtworksTool(FunctionTool):
+    def __init__(self, service):
+        super().__init__(
+            name="get_px_recent_artworks",
+            description=RECENT_ARTWORKS_DESCRIPTION,
+            parameters=recent_artworks_parameters(),
+        )
+        self.service = service
+
+    async def call(self, context, **kwargs):
+        if not self.active:
+            result = {
+                "status": "unavailable",
+                "matched_by": "none",
+                "artworks": [],
+                "message": "最近发图查询工具已停用。",
+            }
+        else:
+            result = await self.service.recent_artworks(context, kwargs)
+        return json.dumps(result, ensure_ascii=False)

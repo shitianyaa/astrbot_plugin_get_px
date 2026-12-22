@@ -264,7 +264,14 @@ def _is_qq_receipt_timeout(exc: Exception) -> bool:
     return "NodeIKernelMsgService/sendMsg" in text and "onMsgInfoListUpdate" in text
 
 
-async def send_once(event, content: list, *, context: str, plugin=None) -> DeliveryStatus:
+async def send_once(
+    event,
+    content: list,
+    *,
+    context: str,
+    plugin=None,
+    delivery_meta: dict | None = None,
+) -> DeliveryStatus:
     """发送前选定路径；仅直连明确读取失败才换编码，不因超时重发。"""
     started = time.monotonic()
     onebot = (
@@ -336,6 +343,11 @@ async def send_once(event, content: list, *, context: str, plugin=None) -> Deliv
             return DeliveryStatus.UNKNOWN
         status = DeliveryStatus.CONFIRMED
         message_id = receipt.get("message_id") if direct and isinstance(receipt, dict) else None
+        if delivery_meta is not None and (
+            (type(message_id) is int and message_id != 0)
+            or (isinstance(message_id, str) and message_id.strip())
+        ):
+            delivery_meta["message_id"] = str(message_id).strip()
         if direct and transport == "file" and not (
             (type(message_id) is int and message_id != 0)
             or (isinstance(message_id, str) and message_id.strip())

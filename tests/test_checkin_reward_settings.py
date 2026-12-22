@@ -410,7 +410,7 @@ async def test_actual_store_uses_preaward_affection_then_next_day_level(monkeypa
 ])
 async def test_actual_handler_passes_grouped_reward_policy(config):
     plugin = GetPxPlugin.__new__(GetPxPlugin)
-    plugin.config = {"checkin_basic": config}
+    plugin.config = {"checkin_basic": {"checkin_enabled": True, **config}}
     with tempfile.TemporaryDirectory() as temp_dir:
         plugin.checkin_store = ConfiguredStore(temp_dir)
         plugin._format_checkin_plain_text = lambda _result: "captured"

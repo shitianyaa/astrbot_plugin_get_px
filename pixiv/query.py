@@ -31,6 +31,9 @@ QUERY_KEYS = frozenset(
         "user_id",
         "illust_id",
         "targets",
+        "seed_artwork",
+        "seed_page",
+        "prefer_same_artwork_pages",
     }
 )
 
@@ -95,6 +98,9 @@ class ArtworkQuery:
     user_id: int | None = None
     illust_id: int | None = None
     targets: tuple[ArtworkTarget, ...] = ()
+    seed_artwork: int | None = None
+    seed_page: int = 1
+    prefer_same_artwork_pages: bool = True
 
     @classmethod
     def from_args(cls, args: dict) -> ArtworkQuery:
@@ -106,7 +112,7 @@ class ArtworkQuery:
             "auto": {"tag"},
             "search": {"tag", "search_target", "sort", "start_date", "end_date"},
             "ranking": {"ranking_mode", "date"},
-            "author": {"user_id"},
+            "author": {"user_id", "seed_artwork", "seed_page", "prefer_same_artwork_pages"},
             "related": {"illust_id"},
             "artwork": {"targets"},
             "recommended": set(),
@@ -140,9 +146,24 @@ class ArtworkQuery:
                     raise QueryError("invalid_request", "日期不存在。") from exc
         if values.get("start_date", "") > values.get("end_date", "9999-12-31"):
             raise QueryError("invalid_request", "开始日期不能晚于结束日期。")
-        for key, required_mode in (("user_id", "author"), ("illust_id", "related")):
-            if mode == required_mode:
-                values[key] = positive_id(values.get(key), artwork=key == "illust_id")
+        if mode == "author":
+            if "user_id" not in values and "seed_artwork" not in values:
+                raise QueryError("invalid_request", "作者模式需要提供 user_id 或 seed_artwork。")
+            if "user_id" in values:
+                values["user_id"] = positive_id(values.get("user_id"), artwork=False)
+            if "seed_artwork" in values:
+                values["seed_artwork"] = positive_id(values.get("seed_artwork"), artwork=True)
+            elif "seed_page" in values or "prefer_same_artwork_pages" in values:
+                raise QueryError("invalid_request", "seed_page 和 prefer_same_artwork_pages 需搭配 seed_artwork 使用。")
+            if "seed_page" in values:
+                page = values["seed_page"]
+                if type(page) is not int or page < 1:
+                    raise QueryError("invalid_request", "seed_page 必须为大于等于 1 的正整数。")
+            if "prefer_same_artwork_pages" in values:
+                if type(values["prefer_same_artwork_pages"]) is not bool:
+                    raise QueryError("invalid_request", "prefer_same_artwork_pages 必须为布尔值。")
+        elif mode == "related":
+            values["illust_id"] = positive_id(values.get("illust_id"), artwork=True)
         if mode == "artwork":
             raw = values.get("targets")
             if not isinstance(raw, list) or not 1 <= len(raw) <= 20:

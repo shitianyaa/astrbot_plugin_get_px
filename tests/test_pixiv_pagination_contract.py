@@ -116,6 +116,7 @@ async def runtime(tmp_path):
     plugin.config = AstrBotConfig(config_path=str(tmp_path / "plugin.json"), schema=deepcopy(schema))
     plugin.config["pixiv_source"].update(preferred_image_source="Pixiv", pixiv_refresh_token="fixture-refresh")
     plugin.config["runtime"].update(rate_limit_seconds=0)
+    plugin.config["checkin_basic"]["checkin_enabled"] = True
     plugin.config["checkin_basic"]["card"].update(checkin_background_tag="")
     plugin.config.save_config()
     plugin._last_request = {}

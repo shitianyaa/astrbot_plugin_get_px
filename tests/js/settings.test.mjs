@@ -3,12 +3,16 @@ import assert from 'node:assert/strict';
 import {
   collectListSelection,
   collectSettingsPatch,
+  collectVisibleSettingsPatch,
   filterSettingsFields,
+  matchesCondition,
   normalizeChoiceOptions,
   parseNumberDraft,
   pickSearchGroup,
   sameSettingValue,
   settingsSearchHits,
+  visibleSettingsFields,
+  visibleSettingsGroups,
 } from '../../pages/pluginCenter/settings.mjs';
 
 const groups = () => [
@@ -183,4 +187,68 @@ test('sameSettingValue compares lists as sets', () => {
   assert.equal(sameSettingValue(['a'], ['a', 'b']), false);
   assert.equal(sameSettingValue(1, 1), true);
   assert.equal(sameSettingValue('1', 1), false);
+});
+
+test('matchesCondition and visibleSettingsGroups filter dependent fields and cross-group sections', () => {
+  const sample = [
+    {
+      key: 'checkin_basic',
+      label: '签到基础',
+      fields: [
+        { key: 'checkin_enabled', value: false },
+        { key: 'checkin_bot_name', value: 'neko', condition: { checkin_enabled: true } },
+        { key: 'checkin_greeting_mode', value: 'hitokoto', condition: { checkin_enabled: true } },
+        {
+          key: 'checkin_ai_greeting_prompt',
+          value: 'prompt',
+          condition: { checkin_enabled: true, checkin_greeting_mode: 'ai' },
+        },
+      ],
+    },
+    {
+      key: 'checkin_shop',
+      label: '签到商店与定价',
+      condition: { checkin_enabled: true },
+      fields: [{ key: 'checkin_theme_cost', value: 1500 }],
+    },
+  ];
+  assert.equal(matchesCondition({ checkin_enabled: true }, { checkin_enabled: false }), false);
+  assert.equal(matchesCondition({ checkin_enabled: true }, { checkin_enabled: true }), true);
+  const whenOff = visibleSettingsGroups(sample, { checkin_enabled: false, checkin_greeting_mode: 'hitokoto' });
+  assert.deepEqual(whenOff.map((g) => g.key), ['checkin_basic']);
+  assert.deepEqual(whenOff[0].fields.map((f) => f.key), ['checkin_enabled']);
+  const whenOnHitokoto = visibleSettingsGroups(sample, { checkin_enabled: true, checkin_greeting_mode: 'hitokoto' });
+  assert.deepEqual(whenOnHitokoto.map((g) => g.key), ['checkin_basic', 'checkin_shop']);
+  assert.deepEqual(whenOnHitokoto[0].fields.map((f) => f.key), ['checkin_enabled', 'checkin_bot_name', 'checkin_greeting_mode']);
+  const whenOnAi = visibleSettingsFields(sample[0].fields, { checkin_enabled: true, checkin_greeting_mode: 'ai' });
+  assert.equal(whenOnAi.some((f) => f.key === 'checkin_ai_greeting_prompt'), true);
+});
+
+test('collectVisibleSettingsPatch omits drafts from fields and groups hidden by conditions', () => {
+  const sample = [
+    {
+      key: 'checkin_basic',
+      label: '签到基础',
+      fields: [
+        { key: 'checkin_enabled', value: true },
+        { key: 'checkin_coin_min', value: 50, condition: { checkin_enabled: true } },
+        { key: 'checkin_coin_max', value: 100, condition: { checkin_enabled: true } },
+      ],
+    },
+    {
+      key: 'checkin_shop',
+      label: '签到商店与定价',
+      condition: { checkin_enabled: true },
+      fields: [{ key: 'checkin_theme_cost', value: 1500 }],
+    },
+  ];
+  // 用户先改了金币下限和商店价格，随后关闭全局签到开关：隐藏项草稿不得随补丁提交。
+  const patch = collectVisibleSettingsPatch(sample, {
+    checkin_enabled: false,
+    checkin_coin_min: 500,
+    checkin_theme_cost: 2000,
+  });
+  assert.deepEqual(patch, {
+    checkin_basic: { checkin_enabled: false },
+  });
 });

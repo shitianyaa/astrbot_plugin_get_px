@@ -94,6 +94,9 @@ def normalize_groups(raw: object) -> list[dict]:
         allow_r18 = item.get("allow_r18", False)
         if type(allow_r18) is not bool:
             raise ValueError("允许 R18 必须是布尔值")
+        checkin_enabled = item.get("checkin_enabled", True)
+        if type(checkin_enabled) is not bool:
+            raise ValueError("启用签到功能必须是布尔值")
         groups.append(
             {
                 "__template_key": "safety_group",
@@ -101,6 +104,7 @@ def normalize_groups(raw: object) -> list[dict]:
                 "name": name.strip(),
                 "sessions": normalized,
                 "allow_r18": allow_r18,
+                "checkin_enabled": checkin_enabled,
                 "custom_terms": list(normalize_terms(item.get("custom_terms", []))),
             }
         )
@@ -272,6 +276,23 @@ class SessionSafetyService:
                 blacklisted_illust_ids=tuple(settings[IDS_KEY]),
             )
 
+    async def is_checkin_enabled(self, session: str) -> bool:
+        """查询当前完整 UMO 会话在特别分组中的签到开关；未分组默认开启。"""
+        session = normalize_session(session)
+        async with self._lock:
+            settings = self._snapshot()
+            selected = next(
+                (
+                    group
+                    for group in settings[CONFIG_KEY]
+                    if session in group["sessions"]
+                ),
+                None,
+            )
+            if selected is None:
+                return True
+            return bool(selected.get("checkin_enabled", True))
+
     async def global_policy(self) -> ContentSafetyPolicy:
         settings = await self.settings()
         return ContentSafetyPolicy(
@@ -312,9 +333,16 @@ class SessionSafetyService:
     async def save_group(self, payload: dict) -> dict:
         async with self._lock:
             if not set(payload).issubset(
-                {"group_id", "name", "sessions", "allow_r18", "custom_terms"}
+                {
+                    "group_id",
+                    "name",
+                    "sessions",
+                    "allow_r18",
+                    "checkin_enabled",
+                    "custom_terms",
+                }
             ):
-                raise ValueError("未知的安全分组字段")
+                raise ValueError("未知的特别分组字段")
             groups = self._snapshot()[CONFIG_KEY]
             group_id = payload.get("group_id") or uuid.uuid4().hex
             existing = next(

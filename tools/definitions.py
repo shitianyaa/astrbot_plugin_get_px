@@ -38,7 +38,22 @@ QUERY_PROPERTIES = {
     },
     "user_id": {
         "type": "string",
-        "description": "仅author，明确的Pixiv作者ID。名称先用get_px_users查询，同名不擅自选择。",
+        "description": "仅author，明确的Pixiv作者ID（与seed_artwork至少填一个）。名称先用get_px_users查询，同名不擅自选择。",
+    },
+    "seed_artwork": {
+        "type": "string",
+        "description": "仅author可选：种子作品ID或标准Pixiv作品链接。提供后优先取该作品的其余未发页，没有或不够时自动按标签相关度优先回退到该作者的其他作品；可省略user_id由种子作品自动解析作者。",
+    },
+    "seed_page": {
+        "type": "integer",
+        "minimum": 1,
+        "default": 1,
+        "description": "仅author搭配seed_artwork：刚发过的种子作品页码（从1开始），用于跳过已发页。",
+    },
+    "prefer_same_artwork_pages": {
+        "type": "boolean",
+        "default": True,
+        "description": "仅author搭配seed_artwork：默认true先发同作品其他页再回退作者其他图；用户明确不要同一作品差分时传false。",
     },
     "illust_id": {
         "type": "string",
@@ -177,6 +192,7 @@ IMAGE_DESCRIPTION = (
     "日榜ranking_mode=day，周榜week，月榜month，保留上游榜单顺序。"
     "指定作品数量由targets决定；"
     "直接发送明确Pixiv列表模式保持上游顺序并按现有去重选取。"
+    "发图成功后结果会附带artworks公开摘要（含id、page、page_count、author、tags）；用户追问同作者或同类型时可直接用mode=author搭配seed_artwork/seed_page优先发同作品其余页再自动回退该作者同类型其他图。"
 )
 
 CONTEXT_DESCRIPTION = (
@@ -208,6 +224,88 @@ USERS_DESCRIPTION = (
     "用户已明确要发图且得到明确ID后，才用get_px_image的author模式发送；只查询身份时不发图。"
     "需要插件配置Pixiv认证。"
 )
+
+RECENT_ARTWORKS_DESCRIPTION = (
+    "只读反查当前消息引用的普通发图作品（不含签到卡），或返回本会话最近一次普通发图的作品摘要（id、page、page_count、author、tags）。"
+    "用于用户对/p发出的图或较早消息中的图追问画师、作品信息或要求发送同作者/同类型图。"
+    "不发图、不扣费；不识别用户自行发送的外部陌生图片。"
+)
+
+CHECKIN_STATUS_DESCRIPTION = (
+    "只读查询当前用户的每日签到状态、连续/累计签到天数、金币、好感度与关系阶段、当前主题、佩戴称号、成就进度、生日、加持状态及万象画卷额度。"
+    "不自动建档、不签到、不扣费；遵守全局与特别分组签到开关。"
+)
+
+CHECKIN_RANKING_DESCRIPTION = (
+    "只读查询当前群聊的签到排行（today今日、month月榜、streak连签、total累计）及当前用户排名。"
+    "仅群聊可用；遵守全局与特别分组签到开关。"
+)
+
+SHOP_CATALOG_DESCRIPTION = (
+    "只读查询签到商店商品目录与定价（好感度加持、背景刷新、全部签到主题及当前用户拥有状态、万象画卷生图额度定价与今日剩余可购数）。"
+    "不执行购买或扣币；用户需要购买时引导发送对应指令。"
+)
+
+CHECKIN_DESCRIPTION = (
+    "仅在用户明确要求每日签到/打卡时执行当前用户的今日签到并发送签到卡。"
+    "遵守全局与特别分组签到开关及幂等/单次提交语义；不要在同条消息内重复调用。"
+)
+
+CHECKIN_CALENDAR_DESCRIPTION = (
+    "仅在用户明确要求查看签到日历时生成并发送当前用户的月度签到日历图。"
+    "遵守全局与特别分组签到开关；不扣费。"
+)
+
+
+def recent_artworks_parameters():
+    return {
+        "type": "object",
+        "properties": {
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 10,
+                "default": 5,
+                "description": "最多返回的作品摘要数量，默认5。",
+            }
+        },
+        "additionalProperties": False,
+    }
+
+
+def checkin_ranking_parameters():
+    return {
+        "type": "object",
+        "properties": {
+            "ranking_type": {
+                "type": "string",
+                "enum": ["today", "month", "streak", "total"],
+                "default": "today",
+                "description": "排行维度：today今日签到、month本月签到、streak连续签到、total累计签到。",
+            },
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 20,
+                "default": 10,
+                "description": "最多返回的排名条目数，默认10。",
+            },
+        },
+        "additionalProperties": False,
+    }
+
+
+def checkin_calendar_parameters():
+    return {
+        "type": "object",
+        "properties": {
+            "month": {
+                "type": "string",
+                "description": "可选，目标月份 YYYY-MM（如 2026-12），省略默认当前北京时间月份；不支持未来月份。",
+            }
+        },
+        "additionalProperties": False,
+    }
 
 
 def image_parameters():

@@ -33,9 +33,19 @@ class SearchMixin:
     def _p_charging_active(self) -> bool:
         return (
             self._p_unit_cost() > 0
-            and self._cfg_bool("checkin_enabled", True)
+            and self._cfg_bool("checkin_enabled", False)
             and getattr(self, "checkin_store", None) is not None
         )
+
+    async def _is_charging_for_event(self, event: AstrMessageEvent) -> bool:
+        """按全局签到开关 + 特别分组会话开关判断本次取图是否扣费。"""
+        if self._p_unit_cost() <= 0 or getattr(self, "checkin_store", None) is None:
+            return False
+        checker = getattr(self, "_is_checkin_enabled_for_event", None)
+        if callable(checker):
+            enabled, _ = await checker(event)
+            return enabled
+        return self._cfg_bool("checkin_enabled", False)
 
     async def _p_balance_error(
         self, user_id: str, count: int, *, unit_cost: int | None = None
@@ -250,7 +260,7 @@ class SearchMixin:
             candidate_stream=candidate_stream,
             rate_limit_checked=rate_limit_checked,
         )
-        if not self._p_charging_active():
+        if not await self._is_charging_for_event(event):
             return await execution.run()
         users = getattr(self, "_paid_image_users", None)
         if users is None:

@@ -51,6 +51,7 @@ from .checkin.commands import CheckinCommandMixin
 from .checkin.greeting import CheckinGreetingGenerator
 from .checkin.holiday import HolidayCalendar
 from .checkin.omnidraw_bridge import OmnidrawBridge
+from .checkin.queries import CheckinQueryMixin
 from .checkin.shop import CheckinShopMixin
 from .pixiv import DeliveryMixin, FiltersMixin, SearchMixin
 from .pixiv.client import PixivClient
@@ -61,6 +62,7 @@ from .pixiv.downloader import ImageDownloader
 from .pixiv.index import ImageIndexStore
 from .pixiv.lolicon import LoliconClient
 from .pixiv.network import NetworkRouting, PROXY_ALL
+from .pixiv.recent import RecentArtworkStore
 from .plugin_api import PluginWebApi
 from .plugin_api.settings import CHECKIN_SECTIONS, migrate_checkin_sections
 
@@ -87,6 +89,7 @@ CHECKIN_HELP_IMAGE = (
 class GetPxPlugin(
     CheckinApplicationMixin,
     CheckinCommandMixin,
+    CheckinQueryMixin,
     CheckinShopMixin,
     CheckinArtworkMixin,
     PixivCommandMixin,
@@ -125,6 +128,7 @@ class GetPxPlugin(
         self._holiday_refresh_task: asyncio.Task | None = None
         self._termination_task: asyncio.Task[None] | None = None
         self.image_tools: ImageToolService | None = None
+        self.recent_artworks = RecentArtworkStore()
         self._checkin_flow_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
             weakref.WeakValueDictionary()
         )
@@ -354,6 +358,9 @@ class GetPxPlugin(
                 f"error_type={type(exc).__name__}"
             )
         self._last_request.clear()
+        recent = getattr(self, "recent_artworks", None)
+        if recent is not None:
+            recent.clear()
         locks = getattr(self, "_checkin_flow_locks", None)
         if locks is not None:
             locks.clear()
@@ -506,7 +513,8 @@ class GetPxPlugin(
     @filter.regex(CHECKIN_REGEX_PATTERN)
     async def checkin_auto_trigger(self, event: AstrMessageEvent):
         """纯文本触发签到。"""
-        if not self._cfg_bool("checkin_enabled", True):
+        enabled, _reason = await self._is_checkin_enabled_for_event(event)
+        if not enabled:
             return
         event.stop_event()
         async for result in self._handle_checkin(event, silent_when_disabled=True):
@@ -520,8 +528,9 @@ class GetPxPlugin(
     async def cmd_checkin_shop(self, event: AstrMessageEvent):
         """查看签到商店。"""
         event.stop_event()
-        if not self._cfg_bool("checkin_enabled", True):
-            yield event.plain_result("签到功能已关闭")
+        enabled, reason = await self._is_checkin_enabled_for_event(event)
+        if not enabled:
+            yield event.plain_result(reason)
             return
         yield event.plain_result(self._build_checkin_shop())
 
@@ -794,6 +803,26 @@ class GetPxPlugin(
             )
         self._last_reward_settings_warning = warning_key
         return settings
+
+    def _global_checkin_enabled(self) -> bool:
+        """读取全局签到总开关；未配置时默认关闭。"""
+        return self._cfg_bool("checkin_enabled", False)
+
+    async def _is_checkin_enabled_for_event(
+        self, event: AstrMessageEvent
+    ) -> tuple[bool, str]:
+        """判断当前会话是否允许使用签到功能。全局关闭优先于特别分组。"""
+        if not self._global_checkin_enabled():
+            return False, "签到功能已关闭"
+        umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
+        safety = getattr(self, "safety_service", None)
+        if umo and safety is not None and hasattr(safety, "is_checkin_enabled"):
+            try:
+                if not await safety.is_checkin_enabled(umo):
+                    return False, "当前会话未开启签到功能"
+            except ValueError:
+                pass
+        return True, ""
 
     def _cfg_bool(self, key: str, default: bool) -> bool:
         val = self._cfg_get(key, default)

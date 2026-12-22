@@ -14,7 +14,7 @@
 | --- | --- | --- | --- |
 | `pixiv_refresh_token` | `string` | 空 | 使用 Pixiv 作为首选或回退时需要填写；留空直接使用 Lolicon |
 | `preferred_image_source` | `enum` | `Lolicon` | 下拉选择 `Lolicon` / `Pixiv`；首选请求失败或无结果时尝试另一源 |
-| `lolicon_exclude_ai` | `bool` | `true` | 仅向 Lolicon API 传递 excludeAI=true/false；是否允许混合 R18 由当前会话安全分组的 allow_r18 决定，未分组默认关闭 |
+| `lolicon_exclude_ai` | `bool` | `true` | 仅向 Lolicon API 传递 excludeAI=true/false；是否允许混合 R18 由当前会话特别分组的 allow_r18 决定，未分组默认关闭 |
 | `lolicon_image_proxy_origins` | `text` | 空 | 每行一个 http(s) origin，最多 5 个按序尝试；仅改写允许列表内 Pixiv 图片主机 |
 | `max_count` | `int` | `5` | 单次命令或同条模型消息累计发图上限，范围 1–20；普通模型取图省略 count 时取 1 张，指定作品按目标数执行，默认值不覆盖已保存的配置 |
 | `p_coin_cost` | `int` | `20` | 命令和模型工具共用的每张金币，范围 0–200；签到关闭或单价为0时免费；收费时正常返回与发送超时均扣费，下载／构建失败及其他发送异常不扣费 |
@@ -92,7 +92,7 @@ Lolicon API 返回作品信息和各档图片 URL，插件筛选后直接下载�
 
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `checkin_enabled` | `bool` | `true` | 签到开关 |
+| `checkin_enabled` | `bool` | `false` | 全局签到开关（新安装默认关闭，已有配置不受影响）；关闭时所有会话均不启用签到且隐藏下方签到配置，管理中心同步联动隐藏商店与万象画卷联动分组 |
 | `checkin_affection_bonus_step_percent` | `int` | `5` | 每个好感度等级档位增加的百分比，范围 0–25；最高挚友档最多 100%；等级系数为排斥/陌生 0、熟悉 1、亲近 2、信赖 3、挚友 4 |
 | `checkin_coin_min` | `int` | `50` | 每日基础金币随机范围的含端点下限，范围 0–10000 |
 | `checkin_coin_max` | `int` | `100` | 每日基础金币随机范围的含端点上限，范围 0–10000；必须不小于下限，相等时固定奖励，支持 0–0 |
@@ -199,7 +199,7 @@ v3.8.8 移除固定句式发图及 `auto_trigger_enabled` 开关，旧键由 Ast
 
 `/p` 统一随机及组合搜索，复用图源优先级；`/pd` 指定作品单页、`/pr` 榜单固定使用 Pixiv。三者和模型工具共用领域执行，沿用命令账单与合并阈值，不新增配置。`/ps` 已移除。
 
-v3.8.8 新增的出站代理配置由管理员设置，不暴露为模型工具参数。原生工具沿用 `max_count`、`p_coin_cost`、`checkin_enabled`、图源、画质、大小上限和当前完整 UMO 安全分组。模式、目标、数量、发送及筛选参数仅作用于本次工具调用，完整约束见 [随包 Skill](../../skills/get-px-image/SKILL.md)。默认 `single`；`auto` 才使用 `forward_threshold`，`forward` 仍受 OneBot 平台能力限制。
+v3.8.8 新增的出站代理配置由管理员设置，不暴露为模型工具参数。原生工具沿用 `max_count`、`p_coin_cost`、全局与特别分组 `checkin_enabled`、图源、画质、大小上限和当前完整 UMO 特别分组。模式、目标、数量、发送及筛选参数仅作用于本次工具调用，完整约束见 [get-px-image Skill](../../skills/get-px-image/SKILL.md) 与 [get-px-checkin Skill](../../skills/get-px-checkin/SKILL.md)。默认 `single`；`auto` 才使用 `forward_threshold`，`forward` 仍受 OneBot 平台能力限制。
 
 模型工具数量结果中，`requested_count` 是请求数量，`effective_count` 是应用配置及余额限制后的执行数量，`max_count` 是本次读取的上限，`count_limits` 列出 `max_count`／`balance`（可同时存在）。缩减原因通过 `notice` 说明；实际候选不足另由 `message` 说明，均不代表标签失效。搜索日志分别记录原始请求数、实际执行数与配置上限。
 

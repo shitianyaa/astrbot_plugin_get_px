@@ -46,6 +46,7 @@ class FakeEvent:
 
 def make_plugin(data_dir: str) -> GetPxPlugin:
     plugin = object.__new__(GetPxPlugin)
+    plugin.config = {"checkin_enabled": True}
     from astrbot_plugin_get_px.pixiv.safety import ContentSafetyPolicy
     plugin._content_safety_policy = AsyncMock(return_value=ContentSafetyPolicy())
     plugin.checkin_store = CheckinStore(data_dir)
@@ -384,7 +385,7 @@ async def test_quota_purchase_free_cost_grant_failure_does_not_refund() -> None:
 async def test_free_configured_theme_is_unlocked_without_deducting_coins() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         plugin = make_plugin(tmp)
-        plugin.config = {"checkin_theme_cost": 0}
+        plugin.config = {"checkin_enabled": True, "checkin_theme_cost": 0}
         event = FakeEvent()
 
         purchased = await plugin._handle_buy_checkin_theme(event, "01")
@@ -422,7 +423,7 @@ async def test_free_configured_theme_is_unlocked_without_deducting_coins() -> No
 async def test_invalid_theme_cost_config_falls_back_to_default(config: dict) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         plugin = make_plugin(tmp)
-        plugin.config = config
+        plugin.config = {"checkin_enabled": True, **config}
         event = FakeEvent()
         await plugin.checkin_store.get_profile("10001")
         set_user_coins(plugin, 2000)
