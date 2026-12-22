@@ -380,6 +380,9 @@ class CheckinApplicationMixin:
                     delivery_status = DeliveryStatus.UNKNOWN
                 if delivery_status is DeliveryStatus.FAILED:
                     raise RuntimeError("签到卡尚未提交")
+                set_extra = getattr(event, "set_extra", None)
+                if callable(set_extra):
+                    set_extra("get_px_checkin_delivery", delivery_status.value)
                 recent = getattr(self, "recent_artworks", None)
                 if recent is not None and delivery_meta.get("message_id"):
                     recent.record_excluded_message(

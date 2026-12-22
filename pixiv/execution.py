@@ -632,6 +632,11 @@ class SearchExecution:
                     session,
                     batch_summaries,
                     message_ids=(mid,) if mid else (),
+                    safety_identity=(
+                        self.policy.cache_identity()
+                        if getattr(self, "policy", None) is not None
+                        else None
+                    ),
                 )
         if status is DeliveryStatus.UNKNOWN:
             self._retain_unknown(ids, images)

@@ -592,3 +592,226 @@ def test_candidate_stream_clone_isolates_seed_containers(tmp_path):
 
     assert stream._seed_tags == {"bluearchive"}
     assert stream._seed_other_pages == [{"id": "153545823:1"}]
+
+
+@pytest.mark.asyncio
+async def test_unmatched_reply_does_not_fallback_to_recent_session(tmp_path):
+    plugin = _make_plugin(tmp_path, checkin_enabled=False)
+    plugin.recent_artworks.record(
+        "bot:GroupMessage:100",
+        [
+            {
+                "index": 1,
+                "id": "1001",
+                "page": 1,
+                "title": "普通图",
+                "author": {"id": "77", "name": "画师"},
+                "tags": ["BlueArchive"],
+                "source": "pixiv",
+            }
+        ],
+        message_ids=("normal-1",),
+    )
+    svc = ImageToolService(plugin)
+    Reply = type("Reply", (), {})
+    # 引用未登记的消息（例如签到日历或外部图）时不得回落到普通发图记录
+    unmatched_reply = Reply()
+    unmatched_reply.id = "calendar-or-external-99"
+    unmatched_reply.text = "2026年12月签到日历"
+    res = await svc.query(
+        _ctx(_make_event(umo="bot:GroupMessage:100", message=[unmatched_reply])),
+        "artworks",
+        {"mode": "recent"},
+    )
+    assert res["status"] == "empty"
+    assert res["matched_by"] == "none"
+    assert res["artworks"] == []
+
+
+@pytest.mark.asyncio
+async def test_recent_artworks_revalidates_cached_summaries_against_current_policy(tmp_path):
+    plugin = _make_plugin(tmp_path, checkin_enabled=False)
+    old_identity = ContentSafetyPolicy().cache_identity()
+    plugin.recent_artworks.record(
+        "bot:GroupMessage:100",
+        [
+            {
+                "index": 1,
+                "id": "3001",
+                "page": 1,
+                "title": "将被拉黑作品",
+                "author": {"id": "10", "name": "a"},
+                "tags": ["Safe"],
+                "source": "pixiv",
+            },
+            {
+                "index": 2,
+                "id": "3002",
+                "page": 1,
+                "title": "将被屏蔽词命中",
+                "author": {"id": "10", "name": "a"},
+                "tags": ["ForbiddenTag"],
+                "source": "pixiv",
+            },
+            {
+                "index": 3,
+                "id": "3003",
+                "page": 1,
+                "title": "正常作品",
+                "author": {"id": "10", "name": "a"},
+                "tags": ["BlueArchive"],
+                "source": "pixiv",
+            },
+        ],
+        message_ids=("batch-1",),
+        safety_identity=old_identity,
+    )
+    # 管理员新增作品黑名单和屏蔽词
+    plugin.config["content_dedupe"]["global_blacklisted_illust_ids"] = ["3001"]
+    plugin.config["content_dedupe"]["global_safety_terms"] = ["ForbiddenTag"]
+    # 3003 因策略变化需重验；返回安全插画
+    plugin.client = SimpleNamespace(
+        public_detail=AsyncMock(
+            return_value={
+                "id": 3003,
+                "title": "正常作品",
+                "user": {"id": 10, "name": "a"},
+                "type": "illust",
+                "visible": True,
+                "restrict": 0,
+                "x_restrict": 0,
+                "tags": [{"name": "BlueArchive"}],
+            }
+        )
+    )
+    svc = ImageToolService(plugin)
+    res = await svc.query(_ctx(_make_event(umo="bot:GroupMessage:100")), "artworks", {"mode": "recent"})
+    assert res["status"] == "ok"
+    assert [(item["index"], item["id"]) for item in res["artworks"]] == [(1, "3003")]
+
+
+@pytest.mark.asyncio
+async def test_recent_mode_enforces_rate_limit_only_for_upstream_detail_and_respects_deadline(tmp_path):
+    import asyncio
+
+    plugin = _make_plugin(tmp_path, checkin_enabled=False)
+    plugin.config["runtime"]["rate_limit_seconds"] = 30
+    plugin.recent_artworks.record(
+        "bot:GroupMessage:100",
+        [
+            {
+                "index": 1,
+                "id": "4001",
+                "page": 1,
+                "title": "缓存作品",
+                "author": {"id": "1", "name": "a"},
+                "tags": ["Safe"],
+                "source": "pixiv",
+            }
+        ],
+        message_ids=("cached-1",),
+    )
+    plugin.client = SimpleNamespace(
+        public_detail=AsyncMock(
+            return_value={
+                "id": 4002,
+                "title": "新作品",
+                "user": {"id": 1, "name": "a"},
+                "type": "illust",
+                "visible": True,
+                "restrict": 0,
+                "x_restrict": 0,
+                "tags": [{"name": "Safe"}],
+            }
+        )
+    )
+    svc = ImageToolService(plugin)
+    # 1. 纯本地缓存命中不触发限频，连续两次都返回 ok
+    assert (await svc.query(_ctx(_make_event(umo="bot:GroupMessage:100")), "artworks", {"mode": "recent"}))["status"] == "ok"
+    assert (await svc.query(_ctx(_make_event(umo="bot:GroupMessage:100")), "artworks", {"mode": "recent"}))["status"] == "ok"
+
+    # 2. 需要联网补查详情时走公开查询限频：首次通过，第二次被 rate_limited 拦截
+    Reply = type("Reply", (), {})
+    r1 = Reply()
+    r1.id = "u-1"
+    r1.text = "🎨 新作品 (ID: 4002)"
+    first = await svc.query(_ctx(_make_event(umo="bot:GroupMessage:100", message=[r1])), "artworks", {"mode": "recent"})
+    assert first["status"] == "ok"
+    second = await svc.query(_ctx(_make_event(umo="bot:GroupMessage:100", message=[r1])), "artworks", {"mode": "recent"})
+    assert second["status"] == "rate_limited"
+
+    # 3. 超出查询截止时间返回 budget_exhausted
+    plugin.config["runtime"]["rate_limit_seconds"] = 0
+
+    async def slow_detail(_pid):
+        await asyncio.sleep(0.2)
+        return None
+
+    plugin.client.public_detail = slow_detail
+    timeout_ctx = SimpleNamespace(
+        context=SimpleNamespace(event=_make_event(umo="bot:GroupMessage:100", user_id="u2", message=[r1])),
+        tool_call_timeout=0.02,
+    )
+    timed_out = await svc.query(timeout_ctx, "artworks", {"mode": "recent"})
+    assert timed_out["status"] == "budget_exhausted"
+
+
+@pytest.mark.asyncio
+async def test_do_checkin_exact_error_match_and_delivery_unknown_reporting(tmp_path):
+    plugin = _make_plugin(tmp_path, checkin_enabled=True)
+    svc = ImageToolService(plugin)
+    plugin._get_checkin_status_payload = AsyncMock(
+        return_value={
+            "status": "ok",
+            "signed_today": True,
+            "total_days": 1,
+            "streak_days": 1,
+            "coins": 50,
+            "relationship_level": "陌生",
+        }
+    )
+
+    # 1. 昵称包含“签到失败”的纯文本回退不能误判为 error
+    async def nickname_fallback(_event):
+        yield _event.plain_result("我叫签到失败 签到成功\n日期: 2026-12-22")
+
+    plugin._handle_checkin = nickname_fallback
+    ev_fb = _make_event()
+    res_fb = await svc.do_checkin(_ctx(ev_fb), {})
+    assert res_fb["status"] == "completed_with_notice"
+
+    # 2. 送达状态 unknown/timed_out 且无文本输出时不得声称卡片已发送
+    async def unknown_send(event):
+        event.set_extra("get_px_checkin_delivery", "unknown")
+        if False:
+            yield None
+
+    plugin._handle_checkin = unknown_send
+    ev_unk = _make_event()
+    res_unk = await svc.do_checkin(_ctx(ev_unk), {})
+    assert res_unk["status"] == "delivery_unknown"
+    assert res_unk["delivery_status"] == "unknown"
+    assert "未确认" in res_unk["message"]
+
+    # 3. 明确 confirmed 才返回已发送卡片
+    async def confirmed_send(event):
+        event.set_extra("get_px_checkin_delivery", "confirmed")
+        if False:
+            yield None
+
+    plugin._handle_checkin = confirmed_send
+    ev_ok = _make_event()
+    res_ok = await svc.do_checkin(_ctx(ev_ok), {})
+    assert res_ok["status"] == "ok"
+    assert res_ok["delivery_status"] == "confirmed"
+    assert "发送签到卡" in res_ok["message"]
+
+    # 4. 真实错误文案仍精确判定为 error
+    async def init_error(event):
+        yield event.plain_result("签到数据尚未初始化，请稍后再试")
+
+    plugin._handle_checkin = init_error
+    plugin._get_checkin_status_payload = AsyncMock(return_value={"status": "error", "signed_today": False})
+    ev_err = _make_event()
+    res_err = await svc.do_checkin(_ctx(ev_err), {})
+    assert res_err["status"] == "error"

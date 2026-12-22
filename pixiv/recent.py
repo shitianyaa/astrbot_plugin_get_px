@@ -77,14 +77,15 @@ class _RecentBatch:
     sent_at: float
     artworks: list[dict]
     message_ids: set[str] = field(default_factory=set)
+    safety_identity: dict | None = None
 
 
-def _extract_reply_info(event) -> tuple[str, str]:
-    """从当前事件中提取引用消息的 (message_id, 文本内容)。"""
+def _extract_reply_info(event) -> tuple[bool, str, str]:
+    """从当前事件中提取 (是否存在 Reply, message_id, 文本内容)。"""
     msg_obj = getattr(event, "message_obj", None)
     chain = getattr(msg_obj, "message", None)
     if not isinstance(chain, (list, tuple)):
-        return "", ""
+        return False, "", ""
     for seg in chain:
         if type(seg).__name__ != "Reply":
             continue
@@ -99,8 +100,8 @@ def _extract_reply_info(event) -> tuple[str, str]:
                 child_text = getattr(child, "text", None)
                 if isinstance(child_text, str) and child_text.strip():
                     texts.append(child_text)
-        return reply_id, "\n".join(texts)
-    return "", ""
+        return True, reply_id, "\n".join(texts)
+    return False, "", ""
 
 
 class RecentArtworkStore:
@@ -123,6 +124,7 @@ class RecentArtworkStore:
         artworks: list[dict],
         *,
         message_ids: tuple[str, ...] = (),
+        safety_identity: dict | None = None,
     ) -> None:
         if not session or not artworks:
             return
@@ -140,6 +142,7 @@ class RecentArtworkStore:
                 sent_at=time.monotonic(),
                 artworks=deepcopy(artworks),
                 message_ids=clean_ids,
+                safety_identity=deepcopy(safety_identity) if safety_identity is not None else None,
             )
         )
 
@@ -163,7 +166,7 @@ class RecentArtworkStore:
     def resolve_for_event(self, event, *, limit: int = 5) -> dict:
         session = str(getattr(event, "unified_msg_origin", "") or "").strip()
         safe_limit = max(1, min(int(limit), 10))
-        reply_id, reply_text = _extract_reply_info(event)
+        has_reply, reply_id, reply_text = _extract_reply_info(event)
         batches = self._sessions.get(session)
         excluded_ids = self._excluded_message_ids.get(session)
 
@@ -173,9 +176,15 @@ class RecentArtworkStore:
         if reply_id and batches:
             for batch in reversed(batches):
                 if reply_id in batch.message_ids:
+                    items = []
+                    for artwork in batch.artworks[:safe_limit]:
+                        copied = deepcopy(artwork)
+                        if batch.safety_identity is not None:
+                            copied["_safety_identity"] = deepcopy(batch.safety_identity)
+                        items.append(copied)
                     return {
                         "matched_by": "reply_message_id",
-                        "artworks": _reindex(batch.artworks[:safe_limit]),
+                        "artworks": _reindex(items),
                     }
 
         if reply_text:
@@ -192,9 +201,12 @@ class RecentArtworkStore:
                     continue
                 seen.add(key)
                 # 优先从本会话缓冲补全元数据，否则返回最小 ID+页码供上层补查详情。
-                cached = self._find_in_batches(batches, pid, page)
+                cached, batch_safety_identity = self._find_in_batches(batches, pid, page)
                 if cached is not None:
-                    found.append(deepcopy(cached))
+                    copied = deepcopy(cached)
+                    if batch_safety_identity is not None:
+                        copied["_safety_identity"] = deepcopy(batch_safety_identity)
+                    found.append(copied)
                 else:
                     found.append(
                         {
@@ -209,6 +221,10 @@ class RecentArtworkStore:
             if found:
                 return {"matched_by": "reply_text_id", "artworks": _reindex(found)}
 
+        # 事件明确带了 Reply 但未命中普通发图时，不得回落到无关的最近普通发图。
+        if has_reply:
+            return {"matched_by": "none", "artworks": []}
+
         if batches:
             collected: list[dict] = []
             seen_recent: set[tuple[str, int]] = set()
@@ -218,7 +234,10 @@ class RecentArtworkStore:
                     if not key[0] or key in seen_recent:
                         continue
                     seen_recent.add(key)
-                    collected.append(artwork)
+                    copied = deepcopy(artwork)
+                    if batch.safety_identity is not None:
+                        copied["_safety_identity"] = deepcopy(batch.safety_identity)
+                    collected.append(copied)
                     if len(collected) >= safe_limit:
                         break
                 if len(collected) >= safe_limit:
@@ -236,14 +255,14 @@ class RecentArtworkStore:
     @staticmethod
     def _find_in_batches(
         batches: deque[_RecentBatch] | None, pid: str, page: int
-    ) -> dict | None:
+    ) -> tuple[dict | None, dict | None]:
         if not batches:
-            return None
+            return None, None
         for batch in reversed(batches):
             for artwork in batch.artworks:
                 if artwork.get("id") == pid and artwork.get("page") == page:
-                    return artwork
-        return None
+                    return artwork, batch.safety_identity
+        return None, None
 
     def clear(self) -> None:
         self._sessions.clear()

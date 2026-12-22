@@ -15,6 +15,7 @@ from ..pixiv.catalog import CandidateStream, artwork_record
 from ..pixiv.constants import MAX_IMAGE_COUNT
 from ..pixiv.selection import ImageSelection, SELECTION_PARAMETERS
 from ..pixiv.query import ArtworkQuery, QUERY_KEYS, MODES, QueryError
+from ..pixiv.safety import matched_illustration_term
 from ..pixiv.discovery import DiscoveryService
 from .checkin_tools import (
     GetPxCheckinInfoTool,
@@ -212,16 +213,14 @@ class ImageToolService:
                         target["status"] = "not_submitted"
 
     async def query(self, context, kind, args):
-        if kind == "artworks" and args.get("mode") == "recent":
-            if not set(args).issubset({"mode", "limit"}):
-                return {
-                    "status": "invalid_request",
-                    "matched_by": "none",
-                    "artworks": [],
-                    "message": "mode=recent 仅支持搭配 limit（1 至 10）。",
-                }
-            recent_args = {"limit": args["limit"]} if "limit" in args else {}
-            return await self.recent_artworks(context, recent_args)
+        is_recent = kind == "artworks" and args.get("mode") == "recent"
+        if is_recent and not set(args).issubset({"mode", "limit"}):
+            return {
+                "status": "invalid_request",
+                "matched_by": "none",
+                "artworks": [],
+                "message": "mode=recent 仅支持搭配 limit（1 至 10）。",
+            }
         task = asyncio.current_task()
         try:
             event = self._event(context)
@@ -241,6 +240,11 @@ class ImageToolService:
             if state.query_deadline is None:
                 state.query_deadline = time.monotonic() + min(
                     timeout, self.plugin._cfg_float("request_timeout", 30.0, 5.0, 120.0)
+                )
+            if is_recent:
+                recent_args = {"limit": args["limit"]} if "limit" in args else {}
+                return await self.recent_artworks(
+                    context, recent_args, deadline=state.query_deadline
                 )
             remaining = min(timeout, state.query_deadline - time.monotonic())
             if remaining <= 0:
@@ -311,7 +315,7 @@ class ImageToolService:
         finally:
             self._calls.discard(task)
 
-    async def recent_artworks(self, context, args):
+    async def recent_artworks(self, context, args, *, deadline: float | None = None):
         if not set(args).issubset({"limit"}):
             return {
                 "status": "invalid_request",
@@ -341,46 +345,119 @@ class ImageToolService:
                     "message": "当前会话暂无最近普通发图记录。",
                 }
             resolved = store.resolve_for_event(event, limit=limit)
-            artworks = []
-            policy = None
+            if not resolved["artworks"]:
+                return {
+                    "status": "empty",
+                    "matched_by": "none",
+                    "artworks": [],
+                    "message": "未找到可关联的普通发图记录（不包含签到卡，也不支持识别外部图片）。",
+                }
+            policy = await self.plugin._content_safety_policy(event)
+            current_identity = policy.cache_identity()
+            blocked_ids = set(policy.blacklisted_illust_ids)
             filter_stream = None
+            admitted = False
+            artworks = []
+            effective_deadline = deadline
+            if effective_deadline is None:
+                timeout = getattr(context, "tool_call_timeout", 30.0)
+                if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
+                    timeout = 30.0
+                effective_deadline = time.monotonic() + min(
+                    timeout, self.plugin._cfg_float("request_timeout", 30.0, 5.0, 120.0)
+                )
             for item in resolved["artworks"]:
-                if item.pop("needs_detail", False):
+                saved_identity = item.pop("_safety_identity", None)
+                needs_detail = bool(item.pop("needs_detail", False))
+                pid = str(item.get("id") or "").partition(":")[0]
+                if pid and pid in blocked_ids:
+                    continue
+                if not needs_detail:
+                    # 缓存摘要先按当前黑名单与关键词过滤，不联网也能即时拦截。
+                    pseudo_illust = {
+                        "id": pid,
+                        "title": item.get("title", ""),
+                        "tags": [
+                            {"name": t} if isinstance(t, str) else t
+                            for t in (item.get("tags") or [])
+                        ],
+                    }
+                    if matched_illustration_term(pseudo_illust, policy):
+                        continue
+                    if saved_identity is not None and saved_identity != current_identity:
+                        # 安全规则变化（如关闭 R18 或新增词涉及翻译标签）时重新拉取详情复核。
+                        needs_detail = True
+                if needs_detail:
+                    if not admitted:
+                        try:
+                            self.discovery._admit(event)
+                        except QueryError as exc:
+                            return {
+                                "status": exc.code,
+                                "matched_by": "none",
+                                "artworks": [],
+                                "message": str(exc),
+                            }
+                        admitted = True
+                    remaining = effective_deadline - time.monotonic()
+                    if remaining <= 0:
+                        if not artworks:
+                            return {
+                                "status": "budget_exhausted",
+                                "matched_by": "none",
+                                "artworks": [],
+                                "message": "公开查询等待预算已用尽，本次没有发送或扣费。",
+                            }
+                        break
                     if getattr(self.plugin, "client", None) is None and hasattr(self.plugin, "_init_client"):
                         self.plugin._init_client()
                     client = getattr(self.plugin, "client", None)
+                    detail = None
                     if client is not None:
                         try:
-                            detail = await client.public_detail(int(item["id"]))
+                            detail = await asyncio.wait_for(
+                                client.public_detail(int(item["id"])), remaining
+                            )
+                        except asyncio.TimeoutError:
+                            if not artworks:
+                                return {
+                                    "status": "budget_exhausted",
+                                    "matched_by": "none",
+                                    "artworks": [],
+                                    "message": "公开查询等待预算已用尽，本次没有发送或扣费。",
+                                }
+                            break
                         except Exception as exc:
                             logger.warning(
                                 f"[GetPx] 引用作品补查详情失败: error_type={type(exc).__name__}"
                             )
                             detail = None
-                        if detail is not None:
-                            if policy is None:
-                                policy = await self.plugin._content_safety_policy(event)
-                            if filter_stream is None:
-                                filter_stream = CandidateStream(
-                                    self.plugin, event, ArtworkQuery(), policy
-                                )
-                            allowed = await filter_stream.filter([detail], dimensions=False)
-                            if not allowed:
-                                continue
-                            rec = artwork_record(detail)
-                            item.update(
-                                {
-                                    "title": rec["title"],
-                                    "author": {
-                                        "id": rec["author"]["id"],
-                                        "name": rec["author"]["name"],
-                                    },
-                                    "tags": rec["tags"][:12],
-                                    "source": "pixiv",
-                                }
+                    if detail is None:
+                        # 策略变化导致重验但无法拉取详情时 fail-closed，避免泄漏旧元数据。
+                        if saved_identity is not None and saved_identity != current_identity:
+                            continue
+                    else:
+                        if filter_stream is None:
+                            filter_stream = CandidateStream(
+                                self.plugin, event, ArtworkQuery(), policy
                             )
-                            if "page_count" in rec:
-                                item["page_count"] = rec["page_count"]
+                        allowed = await filter_stream.filter([detail], dimensions=False)
+                        if not allowed:
+                            continue
+                        rec = artwork_record(detail)
+                        item.update(
+                            {
+                                "title": rec["title"],
+                                "author": {
+                                    "id": rec["author"]["id"],
+                                    "name": rec["author"]["name"],
+                                },
+                                "tags": rec["tags"][:12],
+                                "source": "pixiv",
+                            }
+                        )
+                        if "page_count" in rec:
+                            item["page_count"] = rec["page_count"]
                 item["index"] = len(artworks) + 1
                 artworks.append(item)
             return {
@@ -536,8 +613,13 @@ class ImageToolService:
         task = asyncio.current_task()
         self._calls.add(task)
         try:
+            setter = getattr(event, "set_extra", None)
+            if callable(setter):
+                setter("get_px_checkin_delivery", None)
             outputs = [item async for item in self.plugin._handle_checkin(event)]
             texts = self._extract_result_texts(outputs)
+            getter = getattr(event, "get_extra", None)
+            delivery_status = getter("get_px_checkin_delivery") if callable(getter) else None
             status_payload = await self.plugin._get_checkin_status_payload(event)
             summary = {
                 "signed_today": status_payload.get("signed_today"),
@@ -548,8 +630,12 @@ class ImageToolService:
             }
             if texts:
                 joined = "\n".join(texts)
-                failed_markers = ("签到数据尚未初始化", "无法识别用户 ID", "签到失败")
-                is_error = any(marker in joined for marker in failed_markers) or (
+                failed_messages = (
+                    "签到数据尚未初始化，请稍后再试",
+                    "无法识别用户 ID，暂时不能签到",
+                    "签到失败，请稍后再试",
+                )
+                is_error = any(text in failed_messages for text in texts) or (
                     status_payload.get("status") != "ok"
                     or not status_payload.get("signed_today")
                 )
@@ -560,9 +646,30 @@ class ImageToolService:
                     "message": joined,
                     "summary": summary,
                 }
+            if delivery_status in ("unknown", "timed_out"):
+                return {
+                    "status": "delivery_unknown",
+                    "delivery_status": delivery_status,
+                    "message": "签到记录已保存，但签到卡送达结果未确认，请勿重复调用。",
+                    "summary": summary,
+                }
+            if delivery_status == "confirmed":
+                return {
+                    "status": "ok",
+                    "delivery_status": "confirmed",
+                    "message": "已完成每日签到流程并发送签到卡。",
+                    "summary": summary,
+                }
+            if delivery_status == "accepted":
+                return {
+                    "status": "ok",
+                    "delivery_status": "accepted",
+                    "message": "已完成每日签到流程，签到卡已提交发送。",
+                    "summary": summary,
+                }
             return {
                 "status": "ok",
-                "message": "已完成每日签到流程并发送签到卡。",
+                "message": "已完成每日签到流程。",
                 "summary": summary,
             }
         finally:

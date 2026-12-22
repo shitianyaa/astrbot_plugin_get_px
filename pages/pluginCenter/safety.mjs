@@ -220,6 +220,7 @@ export function mountSafety({ apiGet, apiPost, escapeHtml, showToast, confirmAct
     finally { setBusy(false); }
   });
   function setGlobalCheckinEnabled(enabled) {
+    ++loadSequence;
     settings.global_checkin_enabled = Boolean(enabled);
     if ($("safetyGroupCheckinHint")) $("safetyGroupCheckinHint").textContent = checkinHintText(settings.global_checkin_enabled);
     render();

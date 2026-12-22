@@ -1634,6 +1634,10 @@ input[type="file"]::file-selector-button {
   gap: 2px;
 }
 
+.config-nav-item[hidden] {
+  display: none;
+}
+
 .config-nav-item {
   display: flex;
   align-items: center;

@@ -851,6 +851,11 @@ export function createSettingsPage({ bridge, notify, navigate, confirm, onSaved 
     if (!confirmed) return;
     draft = {};
     invalid = new Map();
+    const visibleGroups = currentVisibleGroups();
+    if (!visibleGroups.some((group) => group.key === activeKey) && visibleGroups.length) {
+      activeKey = visibleGroups[0].key;
+      if (mobileSelect) mobileSelect.value = activeKey;
+    }
     saved = false;
     errorNotice = "";
     renderFields();
