@@ -178,7 +178,7 @@ initialize 获取插件数据目录后，将 `data_dir / "temp"` 注入共享 Im
 
 `main.py` 注册 `/p`、`/pd`、`/pr` 并转交 `pixiv/commands.py`。指令和模型工具均交给 `SearchMixin._execute_search()`，明确 Pixiv 模式由共享入口创建 `CandidateStream`；普通抽图使用 `SourceRequest` 保留选定来源和真实 Pixiv 续页位置，Lolicon 仅有限重抽。作品流、下载、发送和结算共用，模型会话和任务协调继续留在 tools/。
 
-`tools/service.py` 的 `ImageToolService` 统一注册取图与查询工具（`get_px_image`、`get_px_context`、`get_px_artworks`、`get_px_users`、`get_px_recent_artworks`）及签到与商店工具（`get_px_checkin_status`、`get_px_checkin_ranking`、`get_px_shop_catalog`、`get_px_checkin`、`get_px_checkin_calendar`），由 `skills/get-px-image/SKILL.md` 与 `skills/get-px-checkin/SKILL.md` 提供随包调用说明。`main.py` 在初始化后注册工具，卸载时先停用工具、取消并等待在途调用完成结算与清理，再关闭领域资源；生命周期检查覆盖工具解绑。
+`tools/service.py` 的 `ImageToolService` 统一注册 4 个常驻取图与查询工具（`get_px_image`、`get_px_context`、`get_px_artworks` 含 `mode=recent`、`get_px_users`），并在全局 `checkin_enabled` 开启时额外注册 2 个签到与商店工具（`get_px_checkin_info`、`get_px_checkin`），由 `skills/get-px-image/SKILL.md` 与 `skills/get-px-checkin/SKILL.md` 提供随包调用说明。`main.py` 在初始化后注册工具，卸载时先停用工具、取消并等待在途调用完成结算与清理，再关闭领域资源；生命周期检查覆盖工具解绑。
 
 普通发图（`/p`、`/pd`、`/pr`、`get_px_image`，明确排除签到卡、刷新背景和日历）将公开作品摘要写入 `pixiv/recent.py` 的会话内存缓冲（支持 `Reply` 消息 ID 与文本 ID 反查），并由 `get_px_image` 回传 `artworks` 摘要；`author` 模式支持 `seed_artwork`/`seed_page`/`prefer_same_artwork_pages`，优先发送同作品未发页，不足时按原图标签重叠度优先回退同作者其他作品。
 
@@ -192,7 +192,7 @@ initialize 获取插件数据目录后，将 `data_dir / "temp"` 注入共享 Im
 
 ## 模型公开查询与发送
 
-四个原生工具由同一个服务注册与关闭。默认取图保留配置的图源优先级；明确模式通过领域作品流获取候选，再进入共享下载、发送、结算和清理链路。榜单、搜索、作者和关联作品保持上游顺序；指定作品忽略完成历史，但与其他普通取图共享同会话、作品页的在途占用。失败释放未提交占用，送达未知保留占用。
+上述原生工具由同一个服务注册与关闭。默认取图保留配置的图源优先级；明确模式通过领域作品流获取候选，再进入共享下载、发送、结算和清理链路。榜单、搜索、作者和关联作品保持上游顺序；指定作品忽略完成历史，但与其他普通取图共享同会话、作品页的在途占用。失败释放未提交占用，送达未知保留占用。
 
 `pixiv/usage.py` 维护图片使用记录的查询、原子占用及固定窗口，`index.py` 负责连接、锁及调用。新记录按 normal/checkin 业务分类写入，按对应业务及当前窗口读取。普通历史和pending为滚动10分钟，签到对应记录保留最近2个北京时间自然日，彼此独立；分页位置分别保存但统一保留滚动24小时，读取和推进先排除过期起点，并复用索引清理删除闲置过期行；已受理／超时／未知占用也在对应窗口到期时失效。会话内按作品页共享，PID与PID:0视为首张，其他页独立。分页键增加normal/checkin前缀，旧共享游标不读取、不迁入；查询和推进均检查窗口。原子占用仍使用BEGIN IMMEDIATE；分页表增加page_params列保存真实上游续页参数，旧整数位置兼容读取。
 

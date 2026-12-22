@@ -301,12 +301,8 @@ async def test_cursor_memory_is_bounded_and_unload_clears_all_tools(tmp_path, mo
         "get_px_context",
         "get_px_artworks",
         "get_px_users",
-        "get_px_recent_artworks",
-        "get_px_checkin_status",
-        "get_px_checkin_ranking",
-        "get_px_shop_catalog",
+        "get_px_checkin_info",
         "get_px_checkin",
-        "get_px_checkin_calendar",
     }
     first = await service.query(context, "artworks", {"mode": "ranking", "limit": 2})
     monkeypatch.setattr("astrbot_plugin_get_px.pixiv.discovery.QUERY_RECORD_LIMIT", 3)

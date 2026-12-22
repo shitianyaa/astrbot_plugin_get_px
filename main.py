@@ -413,6 +413,10 @@ class GetPxPlugin(
     async def cmd_checkin_help(self, event: AstrMessageEvent):
         """发送签到功能帮助图。"""
         event.stop_event()
+        enabled, reason = await self._is_checkin_enabled_for_event(event)
+        if not enabled:
+            yield event.plain_result(reason)
+            return
         if not CHECKIN_HELP_IMAGE.is_file():
             logger.error(
                 f"{LOG_PREFIX} 签到帮助图片不存在: {CHECKIN_HELP_IMAGE}"

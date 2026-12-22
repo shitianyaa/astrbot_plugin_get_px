@@ -17,16 +17,13 @@ from ..pixiv.selection import ImageSelection, SELECTION_PARAMETERS
 from ..pixiv.query import ArtworkQuery, QUERY_KEYS, MODES, QueryError
 from ..pixiv.discovery import DiscoveryService
 from .checkin_tools import (
-    GetPxCheckinCalendarTool,
-    GetPxCheckinRankingTool,
-    GetPxCheckinStatusTool,
+    GetPxCheckinInfoTool,
     GetPxCheckinTool,
-    GetPxShopCatalogTool,
 )
 from .definitions import MAX_TOOL_TAG_LENGTH
 from .requests import EventRequests
 from .images import GetPxImageTool, GetPxContextTool
-from .discovery import GetPxArtworksTool, GetPxRecentArtworksTool, GetPxUsersTool
+from .discovery import GetPxArtworksTool, GetPxUsersTool
 
 
 class ImageToolService:
@@ -49,13 +46,14 @@ class ImageToolService:
             GetPxContextTool(self),
             GetPxArtworksTool(self),
             GetPxUsersTool(self),
-            GetPxRecentArtworksTool(self),
-            GetPxCheckinStatusTool(self),
-            GetPxCheckinRankingTool(self),
-            GetPxShopCatalogTool(self),
-            GetPxCheckinTool(self),
-            GetPxCheckinCalendarTool(self),
         ]
+        if self.plugin._cfg_bool("checkin_enabled", False):
+            self.tools.extend(
+                [
+                    GetPxCheckinInfoTool(self),
+                    GetPxCheckinTool(self),
+                ]
+            )
         self.plugin.context.add_llm_tools(*self.tools)
         # 旧框架 add_llm_tools 的归属解析不完整，显式指向已注册入口模块。
         for tool in self.tools:
@@ -214,6 +212,16 @@ class ImageToolService:
                         target["status"] = "not_submitted"
 
     async def query(self, context, kind, args):
+        if kind == "artworks" and args.get("mode") == "recent":
+            if not set(args).issubset({"mode", "limit"}):
+                return {
+                    "status": "invalid_request",
+                    "matched_by": "none",
+                    "artworks": [],
+                    "message": "mode=recent 仅支持搭配 limit（1 至 10）。",
+                }
+            recent_args = {"limit": args["limit"]} if "limit" in args else {}
+            return await self.recent_artworks(context, recent_args)
         task = asyncio.current_task()
         try:
             event = self._event(context)
@@ -383,6 +391,57 @@ class ImageToolService:
             }
         finally:
             self._calls.discard(task)
+
+    async def checkin_info(self, context, args):
+        scope = args.get("scope")
+        if scope not in ("status", "ranking", "shop"):
+            return {
+                "status": "invalid_request",
+                "message": "scope 仅支持 status、ranking、shop。",
+            }
+        if scope == "status":
+            if set(args) != {"scope"}:
+                return {
+                    "status": "invalid_request",
+                    "message": "scope=status 不接受其他参数。",
+                }
+            return await self.checkin_status(context, {})
+        if scope == "shop":
+            if set(args) != {"scope"}:
+                return {
+                    "status": "invalid_request",
+                    "message": "scope=shop 不接受其他参数。",
+                }
+            return await self.shop_catalog(context, {})
+        if not set(args).issubset({"scope", "ranking_type", "limit"}):
+            return {
+                "status": "invalid_request",
+                "message": "scope=ranking 仅支持 ranking_type 和 limit 参数。",
+            }
+        ranking_args = {k: v for k, v in args.items() if k != "scope"}
+        return await self.checkin_ranking(context, ranking_args)
+
+    async def checkin_action(self, context, args):
+        action = args.get("action", "checkin")
+        if not isinstance(action, str) or action not in ("checkin", "calendar"):
+            return {
+                "status": "invalid_request",
+                "message": "action 仅支持 checkin、calendar。",
+            }
+        if action == "checkin":
+            if not set(args).issubset({"action"}):
+                return {
+                    "status": "invalid_request",
+                    "message": "action=checkin 不接受其他参数。",
+                }
+            return await self.do_checkin(context, {})
+        if not set(args).issubset({"action", "month"}):
+            return {
+                "status": "invalid_request",
+                "message": "action=calendar 仅支持可选参数 month。",
+            }
+        cal_args = {"month": args["month"]} if "month" in args else {}
+        return await self.checkin_calendar(context, cal_args)
 
     async def checkin_status(self, context, args):
         if args:

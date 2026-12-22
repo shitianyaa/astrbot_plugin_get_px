@@ -1,4 +1,4 @@
-"""签到与商店相关的原生模型工具（3 个只读查询 + 2 个无扣币动作）。"""
+"""签到与商店相关的原生模型工具（1 个只读查询 + 1 个签到/日历动作）。"""
 
 from __future__ import annotations
 
@@ -7,13 +7,10 @@ import json
 from astrbot.api import FunctionTool, logger
 
 from .definitions import (
-    CHECKIN_CALENDAR_DESCRIPTION,
     CHECKIN_DESCRIPTION,
-    CHECKIN_RANKING_DESCRIPTION,
-    CHECKIN_STATUS_DESCRIPTION,
-    SHOP_CATALOG_DESCRIPTION,
-    checkin_calendar_parameters,
-    checkin_ranking_parameters,
+    CHECKIN_INFO_DESCRIPTION,
+    checkin_info_parameters,
+    checkin_parameters,
 )
 
 
@@ -44,43 +41,17 @@ class _BaseCheckinTool(FunctionTool):
         return json.dumps(result, ensure_ascii=False)
 
 
-class GetPxCheckinStatusTool(_BaseCheckinTool):
+class GetPxCheckinInfoTool(_BaseCheckinTool):
     def __init__(self, service):
         super().__init__(
             service,
-            name="get_px_checkin_status",
-            description=CHECKIN_STATUS_DESCRIPTION,
-            parameters={"type": "object", "properties": {}, "additionalProperties": False},
+            name="get_px_checkin_info",
+            description=CHECKIN_INFO_DESCRIPTION,
+            parameters=checkin_info_parameters(),
         )
 
     async def _run(self, context, kwargs):
-        return await self.service.checkin_status(context, kwargs)
-
-
-class GetPxCheckinRankingTool(_BaseCheckinTool):
-    def __init__(self, service):
-        super().__init__(
-            service,
-            name="get_px_checkin_ranking",
-            description=CHECKIN_RANKING_DESCRIPTION,
-            parameters=checkin_ranking_parameters(),
-        )
-
-    async def _run(self, context, kwargs):
-        return await self.service.checkin_ranking(context, kwargs)
-
-
-class GetPxShopCatalogTool(_BaseCheckinTool):
-    def __init__(self, service):
-        super().__init__(
-            service,
-            name="get_px_shop_catalog",
-            description=SHOP_CATALOG_DESCRIPTION,
-            parameters={"type": "object", "properties": {}, "additionalProperties": False},
-        )
-
-    async def _run(self, context, kwargs):
-        return await self.service.shop_catalog(context, kwargs)
+        return await self.service.checkin_info(context, kwargs)
 
 
 class GetPxCheckinTool(_BaseCheckinTool):
@@ -89,21 +60,8 @@ class GetPxCheckinTool(_BaseCheckinTool):
             service,
             name="get_px_checkin",
             description=CHECKIN_DESCRIPTION,
-            parameters={"type": "object", "properties": {}, "additionalProperties": False},
+            parameters=checkin_parameters(),
         )
 
     async def _run(self, context, kwargs):
-        return await self.service.do_checkin(context, kwargs)
-
-
-class GetPxCheckinCalendarTool(_BaseCheckinTool):
-    def __init__(self, service):
-        super().__init__(
-            service,
-            name="get_px_checkin_calendar",
-            description=CHECKIN_CALENDAR_DESCRIPTION,
-            parameters=checkin_calendar_parameters(),
-        )
-
-    async def _run(self, context, kwargs):
-        return await self.service.checkin_calendar(context, kwargs)
+        return await self.service.checkin_action(context, kwargs)

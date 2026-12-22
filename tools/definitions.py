@@ -1,4 +1,4 @@
-"""四个模型工具的说明与独立参数定义；每次构造返回新字典。"""
+"""模型工具的说明与独立参数定义；每次构造返回新字典。"""
 
 from copy import deepcopy
 
@@ -203,11 +203,12 @@ CONTEXT_DESCRIPTION = (
 )
 
 ARTWORKS_DESCRIPTION = (
-    "仅查询公开作品详情或候选元数据，不发图、不扣费、不下载、不占用图片使用记录，也不按已发送历史排除候选。"
+    "仅查询公开作品详情、候选元数据，或反查当前消息引用／本会话最近一次普通发图摘要（mode=recent），不发图、不扣费、不下载、不占用图片使用记录，也不按已发送历史排除候选。"
     "用户直接要图时优先get_px_image；"
+    "用户对/p发出的图或较早消息中的图追问画师、作品信息或要求发送同作者/同类型图时，先用mode=recent（不含签到卡、刷新背景、签到日历，也不识别外部陌生图片）。"
     "用户要挑热门图时先查候选热度再选定作品发送；"
     "只有要挑选或查信息才列候选。"
-    "支持相同取图模式；"
+    "支持与发图相同的模式外加recent；"
     "搜索文本传tag，可按标签或标题/简介匹配；默认按发布时间倒序，不支持服务端热门排序。"
     "可组合模式条件、尺寸筛选、limit及include_stats；返回字段固定，不接受fields参数。"
     "include_stats仅补查统计，不改变顺序；未指定热度指标时以已知收藏数为主，点赞和浏览辅助，不编造综合评分。"
@@ -225,84 +226,63 @@ USERS_DESCRIPTION = (
     "需要插件配置Pixiv认证。"
 )
 
-RECENT_ARTWORKS_DESCRIPTION = (
-    "只读反查当前消息引用的普通发图作品（不含签到卡），或返回本会话最近一次普通发图的作品摘要（id、page、page_count、author、tags）。"
-    "用于用户对/p发出的图或较早消息中的图追问画师、作品信息或要求发送同作者/同类型图。"
-    "不发图、不扣费；不识别用户自行发送的外部陌生图片。"
-)
-
-CHECKIN_STATUS_DESCRIPTION = (
-    "只读查询当前用户的每日签到状态、连续/累计签到天数、金币、好感度与关系阶段、当前主题、佩戴称号、成就进度、生日、加持状态及万象画卷额度。"
-    "不自动建档、不签到、不扣费；遵守全局与特别分组签到开关。"
-)
-
-CHECKIN_RANKING_DESCRIPTION = (
-    "只读查询当前群聊的签到排行（today今日、month月榜、streak连签、total累计）及当前用户排名。"
-    "仅群聊可用；遵守全局与特别分组签到开关。"
-)
-
-SHOP_CATALOG_DESCRIPTION = (
-    "只读查询签到商店商品目录与定价（好感度加持、背景刷新、全部签到主题及当前用户拥有状态、万象画卷生图额度定价与今日剩余可购数）。"
-    "不执行购买或扣币；用户需要购买时引导发送对应指令。"
+CHECKIN_INFO_DESCRIPTION = (
+    "只读查询签到系统信息，不自动建档、不签到、不扣费，遵守全局与特别分组签到开关。"
+    "scope=status查当前用户签到状态、金币、好感度、主题、称号、成就、生日、加持及万象画卷额度；"
+    "scope=ranking查当前群聊排行（today/month/streak/total，仅群聊可用，可用ranking_type和limit）；"
+    "scope=shop查商店商品目录、定价、主题拥有状态及万象画卷额度。"
+    "不执行购买或扣币；用户想购买或更换主题/称号/生日时引导使用对应指令。"
 )
 
 CHECKIN_DESCRIPTION = (
-    "仅在用户明确要求每日签到/打卡时执行当前用户的今日签到并发送签到卡。"
-    "遵守全局与特别分组签到开关及幂等/单次提交语义；不要在同条消息内重复调用。"
-)
-
-CHECKIN_CALENDAR_DESCRIPTION = (
-    "仅在用户明确要求查看签到日历时生成并发送当前用户的月度签到日历图。"
-    "遵守全局与特别分组签到开关；不扣费。"
+    "执行签到动作并发图，遵守全局与特别分组签到开关及幂等/单次提交语义；不要在同条消息内对同一动作重复调用。"
+    "action=checkin（默认）仅在用户明确要求每日签到/打卡时执行今日签到并发签到卡；"
+    "action=calendar仅在用户明确要求查看签到日历时生成并发月度日历图（不签到、不扣费，可选month=YYYY-MM）。"
 )
 
 
-def recent_artworks_parameters():
+def checkin_info_parameters():
     return {
         "type": "object",
         "properties": {
-            "limit": {
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 10,
-                "default": 5,
-                "description": "最多返回的作品摘要数量，默认5。",
-            }
-        },
-        "additionalProperties": False,
-    }
-
-
-def checkin_ranking_parameters():
-    return {
-        "type": "object",
-        "properties": {
+            "scope": {
+                "type": "string",
+                "enum": ["status", "ranking", "shop"],
+                "description": "查询范围：status个人签到状态、ranking当前群签到排行、shop商店目录与定价。",
+            },
             "ranking_type": {
                 "type": "string",
                 "enum": ["today", "month", "streak", "total"],
                 "default": "today",
-                "description": "排行维度：today今日签到、month本月签到、streak连续签到、total累计签到。",
+                "description": "仅scope=ranking：today今日签到、month本月签到、streak连续签到、total累计签到。",
             },
             "limit": {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 20,
                 "default": 10,
-                "description": "最多返回的排名条目数，默认10。",
+                "description": "仅scope=ranking：最多返回的排名条目数，默认10。",
             },
         },
+        "required": ["scope"],
         "additionalProperties": False,
     }
 
 
-def checkin_calendar_parameters():
+def checkin_parameters():
     return {
         "type": "object",
         "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["checkin", "calendar"],
+                "default": "checkin",
+                "description": "checkin（默认）执行今日每日签到并发签到卡；calendar仅生成并发月度签到日历图（不签到、不扣费）。",
+            },
             "month": {
                 "type": "string",
-                "description": "可选，目标月份 YYYY-MM（如 2026-12），省略默认当前北京时间月份；不支持未来月份。",
-            }
+                "description": "仅action=calendar可选：目标月份 YYYY-MM（如 2026-12），省略默认当前北京时间月份；不支持未来月份。",
+            },
         },
         "additionalProperties": False,
     }
@@ -329,6 +309,8 @@ def artwork_parameters():
             + "。不下载或检查实际文件。"
         )
     properties.update(deepcopy(ARTWORK_QUERY_OPTIONS))
+    properties["mode"]["enum"] = [*MODES, "recent"]
+    properties["mode"]["description"] += " recent仅查询工具支持：反查引用消息或本会话最近普通发图摘要（不含签到卡），此时仅可搭配limit（1-10）。"
     return {"type": "object", "properties": properties, "additionalProperties": False}
 
 

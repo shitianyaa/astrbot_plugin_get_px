@@ -30,9 +30,24 @@ export function validateGroupDraft(draft, groups) {
   return draft;
 }
 
+export function checkinBadgeInfo(group, globalCheckinEnabled) {
+  const globalOn = globalCheckinEnabled !== false;
+  const groupOn = group?.checkin_enabled !== false;
+  if (!groupOn) return { label: "签到关闭", muted: true };
+  if (!globalOn) return { label: "签到 · 全局已关", muted: true };
+  return { label: "签到开启", muted: false };
+}
+
+export function checkinHintText(globalCheckinEnabled) {
+  if (globalCheckinEnabled === false) {
+    return "当前全局签到已关闭，此设置暂不生效；开启全局签到后生效。";
+  }
+  return "默认开启，仅在全局签到开启时生效；关闭后本组会话停用签到与商店且取图免扣金币。";
+}
+
 export function mountSafety({ apiGet, apiPost, escapeHtml, showToast, confirmAction, onChange }) {
   const $ = id => document.getElementById(id);
-  let settings = { safety_groups: [], global_safety_terms: [], keyword_match_mode: "宽松" };
+  let settings = { safety_groups: [], global_safety_terms: [], keyword_match_mode: "宽松", global_checkin_enabled: true };
   let draft = null, baseline = null, busy = false, trigger = null;
   let loadSequence = 0, restoreTrigger = true;
   let termsSaving = false;
@@ -70,7 +85,10 @@ export function mountSafety({ apiGet, apiPost, escapeHtml, showToast, confirmAct
     $("policyCount").textContent = String(settings.safety_groups.length);
     const query = $("policySearch").value.trim().toLocaleLowerCase();
     const groups = settings.safety_groups.filter(group => `${group.name} ${group.sessions.join(" ")}`.toLocaleLowerCase().includes(query));
-    $("policyList").innerHTML = groups.map(group => `<button type="button" class="safety-group-card" data-edit-group="${escapeHtml(group.group_id)}"><strong>${escapeHtml(group.name)}</strong><span class="safety-badges"><span class="safety-rating ${group.allow_r18 ? "sensitive" : ""}">${group.allow_r18 ? "允许 R18" : "仅普通分级"}</span><span class="safety-rating ${group.checkin_enabled === false ? "muted" : ""}">${group.checkin_enabled === false ? "签到关闭" : "签到开启"}</span></span><span>${group.sessions.length} 个会话 · ${group.custom_terms.length} 个附加关键词</span><small>${group.sessions.length ? escapeHtml(group.sessions[0]) : "尚未关联会话"}</small></button>`).join("") || '<div class="empty">暂无匹配分组。未分组会话仍遵循全局规则，R18 关闭，全局签到开启时默认允许签到。</div>';
+    $("policyList").innerHTML = groups.map(group => {
+      const checkinBadge = checkinBadgeInfo(group, settings.global_checkin_enabled);
+      return `<button type="button" class="safety-group-card" data-edit-group="${escapeHtml(group.group_id)}"><strong>${escapeHtml(group.name)}</strong><span class="safety-badges"><span class="safety-rating ${group.allow_r18 ? "sensitive" : ""}">${group.allow_r18 ? "允许 R18" : "仅普通分级"}</span><span class="safety-rating ${checkinBadge.muted ? "muted" : ""}">${checkinBadge.label}</span></span><span>${group.sessions.length} 个会话 · ${group.custom_terms.length} 个附加关键词</span><small>${group.sessions.length ? escapeHtml(group.sessions[0]) : "尚未关联会话"}</small></button>`;
+    }).join("") || '<div class="empty">暂无匹配分组。未分组会话仍遵循全局规则，R18 关闭，全局签到开启时默认允许签到。</div>';
     setTermsBusy(termsSaving);
   }
   function setTermsBusy(value) {
@@ -111,6 +129,7 @@ export function mountSafety({ apiGet, apiPost, escapeHtml, showToast, confirmAct
     $("safetyGroupSessions").value = draft.sessions.join("\n");
     $("safetyGroupR18").checked = draft.allow_r18;
     if ($("safetyGroupCheckin")) $("safetyGroupCheckin").checked = draft.checkin_enabled;
+    if ($("safetyGroupCheckinHint")) $("safetyGroupCheckinHint").textContent = checkinHintText(settings.global_checkin_enabled);
     $("safetyGroupTerms").value = draft.custom_terms.join("\n");
     $("safetyGroupError").textContent = "";
     $("safetyGroupDelete").hidden = !draft.group_id;
@@ -200,5 +219,10 @@ export function mountSafety({ apiGet, apiPost, escapeHtml, showToast, confirmAct
     catch (error) { if (dialog.open) $("safetyGroupError").textContent = error.message; else showToast(error.message, "error"); }
     finally { setBusy(false); }
   });
-  return { reload };
+  function setGlobalCheckinEnabled(enabled) {
+    settings.global_checkin_enabled = Boolean(enabled);
+    if ($("safetyGroupCheckinHint")) $("safetyGroupCheckinHint").textContent = checkinHintText(settings.global_checkin_enabled);
+    render();
+  }
+  return { reload, setGlobalCheckinEnabled };
 }

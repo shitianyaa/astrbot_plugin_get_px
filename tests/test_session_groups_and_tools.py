@@ -101,6 +101,8 @@ def test_settings_snapshot_propagates_conditions_and_cross_group_conditions(tmp_
     by_group = {group["key"]: group for group in snap["groups"]}
     assert by_group["checkin_shop"]["condition"] == {"checkin_enabled": True}
     assert by_group["checkin_omnidraw"]["condition"] == {"checkin_enabled": True}
+    pixiv_fields = {f["key"]: f for f in by_group["pixiv_source"]["fields"]}
+    assert pixiv_fields["p_coin_cost"]["condition"] == {"checkin_enabled": True}
     basic_fields = {f["key"]: f for f in by_group["checkin_basic"]["fields"]}
     assert "condition" not in basic_fields["checkin_enabled"]
     assert basic_fields["checkin_bot_name"]["condition"] == {"checkin_enabled": True}
@@ -163,50 +165,65 @@ async def test_special_group_checkin_toggle_and_global_override(tmp_path):
 
 @pytest.mark.asyncio
 async def test_checkin_and_shop_tools_readonly_and_disabled_guard(tmp_path):
-    plugin = _make_plugin(tmp_path, checkin_enabled=True)
-    svc = ImageToolService(plugin)
-    svc.register()
-    tool_names = {tool.name for tool in svc.tools}
-    assert {
+    # 全局关闭时仅注册 4 个取图/查询工具，不注册签到工具
+    plugin_off = _make_plugin(tmp_path, checkin_enabled=False)
+    svc_off = ImageToolService(plugin_off)
+    svc_off.register()
+    assert {tool.name for tool in svc_off.tools} == {
         "get_px_image",
         "get_px_context",
         "get_px_artworks",
         "get_px_users",
-        "get_px_recent_artworks",
-        "get_px_checkin_status",
-        "get_px_checkin_ranking",
-        "get_px_shop_catalog",
+    }
+
+    # 全局开启时额外注册 2 个签到工具（共 6 个）
+    plugin = _make_plugin(tmp_path, checkin_enabled=True)
+    svc = ImageToolService(plugin)
+    svc.register()
+    assert {tool.name for tool in svc.tools} == {
+        "get_px_image",
+        "get_px_context",
+        "get_px_artworks",
+        "get_px_users",
+        "get_px_checkin_info",
         "get_px_checkin",
-        "get_px_checkin_calendar",
-    }.issubset(tool_names)
+    }
 
     ev = _make_event(umo="bot:GroupMessage:100", group_id="100")
-    status = await svc.checkin_status(_ctx(ev), {})
+    status = await svc.checkin_info(_ctx(ev), {"scope": "status"})
     assert status["status"] == "ok"
     assert status["profile_exists"] is False
     assert status["signed_today"] is False
     # 只读查询不自动建档
     assert await plugin.checkin_store.find_profile("u1") is None
 
-    catalog = await svc.shop_catalog(_ctx(ev), {})
+    # 非 ranking scope 不接受额外参数
+    assert (await svc.checkin_info(_ctx(ev), {"scope": "status", "limit": 5}))["status"] == "invalid_request"
+    assert (await svc.checkin_info(_ctx(ev), {"scope": "unknown"}))["status"] == "invalid_request"
+
+    catalog = await svc.checkin_info(_ctx(ev), {"scope": "shop"})
     assert catalog["status"] == "ok"
     assert catalog["theme_cost"] == 1500
     assert any(item["category"] == "theme" for item in catalog["items"])
 
-    ranking = await svc.checkin_ranking(_ctx(ev), {"ranking_type": "today"})
+    ranking = await svc.checkin_info(_ctx(ev), {"scope": "ranking", "ranking_type": "today"})
     assert ranking["status"] == "ok"
     assert ranking["entries"] == []
 
     # 私聊看排行返回 group_only
     ev_private = _make_event(umo="bot:FriendMessage:u1", group_id="")
-    private_rank = await svc.checkin_ranking(_ctx(ev_private), {})
+    private_rank = await svc.checkin_info(_ctx(ev_private), {"scope": "ranking"})
     assert private_rank["status"] == "group_only"
+
+    # checkin_action 参数校验
+    assert (await svc.checkin_action(_ctx(ev), {"action": "checkin", "month": "2026-12"}))["status"] == "invalid_request"
+    assert (await svc.checkin_action(_ctx(ev), {"action": "invalid"}))["status"] == "invalid_request"
 
     # 全局关闭时全部返回 disabled
     plugin.config["checkin_basic"]["checkin_enabled"] = False
-    assert (await svc.checkin_status(_ctx(ev), {}))["status"] == "disabled"
-    assert (await svc.do_checkin(_ctx(ev), {}))["status"] == "disabled"
-    assert (await svc.checkin_calendar(_ctx(ev), {}))["status"] == "disabled"
+    assert (await svc.checkin_info(_ctx(ev), {"scope": "status"}))["status"] == "disabled"
+    assert (await svc.checkin_action(_ctx(ev), {}))["status"] == "disabled"
+    assert (await svc.checkin_action(_ctx(ev), {"action": "calendar"}))["status"] == "disabled"
 
 
 @pytest.mark.asyncio
@@ -308,10 +325,14 @@ async def test_recent_artworks_reply_lookup_and_no_checkin_pollution(tmp_path):
     reply.id = "msg-42"
     reply.text = "🎨 アズサ シャワー室 (ID: 153545823)"
     ev_reply = _make_event(umo="bot:GroupMessage:100", message=[reply])
-    res = await svc.recent_artworks(_ctx(ev_reply), {})
+    res = await svc.query(_ctx(ev_reply), "artworks", {"mode": "recent"})
     assert res["status"] == "ok"
     assert res["matched_by"] == "reply_message_id"
     assert res["artworks"][0]["author"]["id"] == "574611"
+
+    # mode=recent 不接受无关查询参数
+    bad = await svc.query(_ctx(ev_reply), "artworks", {"mode": "recent", "tag": "miku"})
+    assert bad["status"] == "invalid_request"
 
     # 仅文本引用（无缓存 message_id）也能通过 ID 命中并补全
     reply2 = Reply()

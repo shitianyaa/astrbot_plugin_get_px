@@ -196,7 +196,7 @@ function statusLabel({ count, invalidCount, saving, loaded, saved, error }) {
   return loaded ? "配置已同步" : "正在读取设置…";
 }
 
-export function createSettingsPage({ bridge, notify, navigate, confirm }) {
+export function createSettingsPage({ bridge, notify, navigate, confirm, onSaved }) {
   const form = byId("configSettingsForm");
   const fieldsNode = byId("settingsGroups");
   const navNode = byId("settingsNav");
@@ -824,6 +824,7 @@ export function createSettingsPage({ bridge, notify, navigate, confirm }) {
       invalid = new Map();
       saved = true;
       renderFields();
+      onSaved?.(result.values);
       notify("插件设置已保存");
     } catch (error) {
       errorNotice = `${error?.message || "设置保存失败"}；修改仍保留在页面中，可重试。`;

@@ -27,6 +27,10 @@ GROUP_CONDITIONS = {
     "checkin_shop": {"checkin_enabled": True},
     "checkin_omnidraw": {"checkin_enabled": True},
 }
+# 跨分组字段条件仅注入管理中心快照；_conf_schema.json 保持宿主支持的同级 condition。
+FIELD_CONDITIONS = {
+    "p_coin_cost": {"checkin_enabled": True},
+}
 # 全局安全规则与会话安全分组由 SessionSafetyService 独占读写；
 # 通用设置页只展示跳转入口，禁止通过通用接口写入，避免覆盖安全列表引用。
 SAFETY_KEYS = frozenset(
@@ -193,6 +197,11 @@ def settings_snapshot(plugin: Any) -> dict[str, Any]:
             }
             if isinstance(spec.get("condition"), dict) and spec["condition"]:
                 descriptor["condition"] = deepcopy(spec["condition"])
+            if key in FIELD_CONDITIONS:
+                descriptor["condition"] = {
+                    **descriptor.get("condition", {}),
+                    **deepcopy(FIELD_CONDITIONS[key]),
+                }
             if key in SAFETY_KEYS or spec.get("type") == "template_list":
                 descriptor["delegated"] = True
                 descriptor["view"] = DELEGATED_VIEWS.get(key, "policies")

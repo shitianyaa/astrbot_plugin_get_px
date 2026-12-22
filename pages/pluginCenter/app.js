@@ -1054,6 +1054,11 @@ async function start() {
     navigate: switchView,
     confirm: ({ title, message, confirmLabel }) =>
       confirmAction(title, message, confirmLabel),
+    onSaved(values) {
+      if (typeof values?.checkin_basic?.checkin_enabled === "boolean") {
+        safetyPanel.setGlobalCheckinEnabled(values.checkin_basic.checkin_enabled);
+      }
+    },
   });
   const initialView = location.hash.slice(1);
   switchView(initialView || "ranking");

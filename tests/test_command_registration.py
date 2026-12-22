@@ -130,6 +130,7 @@ def test_checkin_calendar_is_a_top_level_command_and_delegates_month() -> None:
 def test_checkin_help_sends_the_help_image() -> None:
     event = _CheckinHelpEvent()
     plugin = object.__new__(main.GetPxPlugin)
+    plugin.config = {"checkin_basic": {"checkin_enabled": True}}
 
     output = asyncio.run(_collect(plugin.cmd_checkin_help(event)))
 
@@ -139,6 +140,17 @@ def test_checkin_help_sends_the_help_image() -> None:
     assert type(output[0][0]).__name__ == "Image"
     assert Path(output[0][0].path) == main.CHECKIN_HELP_IMAGE
     assert main.CHECKIN_HELP_IMAGE.is_file()
+
+
+def test_checkin_help_respects_checkin_switch() -> None:
+    event = _CheckinHelpEvent()
+    plugin = object.__new__(main.GetPxPlugin)
+    plugin.config = {"checkin_basic": {"checkin_enabled": False}}
+
+    output = asyncio.run(_collect(plugin.cmd_checkin_help(event)))
+
+    assert event.stopped
+    assert output == ["签到功能已关闭"]
 
 
 def test_checkin_admin_subcommands_keep_admin_permission() -> None:
