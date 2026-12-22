@@ -1,5 +1,25 @@
 # 更新日志
 
+## v4.1.0 (2026-12-22)
+
+### 特别分组与配置条件显隐
+
+- 复用 `content_dedupe.safety_groups` 升级为「特别分组」，新增分组级 `checkin_enabled` 开关（默认开启），支持按完整 UMO 单独关闭指定会话的签到、商店、日历与排行，并在关闭时同步免扣取图金币、免触发跨消息收费并发锁。
+- 全局签到开关（`checkin_enabled`）新安装默认值调整为关闭（已有用户配置不受影响），全局关闭优先于特别分组。
+- 为 `_conf_schema.json` 添加同级 `condition` 条件显隐规则，并在 Plugin Pages 管理中心支持同级与跨分组条件显隐（关闭全局签到时自动隐藏关联配置项及「签到商店与定价」「万象画卷联动」分组，保存仅提交当前可见项草稿）。
+- 优化管理中心「特别分组」卡片悬停圆角样式与徽章展示。
+
+### 模型工具与同作者联动
+
+- 新增 5 个签到与商店原生工具（`get_px_checkin_status`、`get_px_checkin_ranking`、`get_px_shop_catalog`、`get_px_checkin`、`get_px_checkin_calendar`）及随包 `get-px-checkin` Skill；只读工具不自动建档，不暴露代扣金币购买或安全规则编辑能力。
+- 普通发图（`/p`、`/pd`、`/pr`、`get_px_image`，明确排除签到卡、刷新背景和签到日历）新增 `artworks` 公开摘要与会话内最近发图缓存；新增 `get_px_recent_artworks` 支持引用消息反查与单张直发多图聚合。
+- `author` 模式新增 `seed_artwork`、`seed_page` 与 `prefer_same_artwork_pages`，追问同作者或同类型时默认先发送同作品其余未发页，不足时按原图标签重叠度优先回退同作者其他作品；同步精简优化 `get-px-image` Skill。
+
+### OneBot 发送诊断与兼容模式
+
+- 新增 OneBot 图片回执超时诊断和可选的 AstrBot 原生发图模式（`runtime.onebot_use_framework_send`），默认仍走直连。
+- 原生模式在提交前准备单图、合并转发和签到卡图片；读取失败或准备期间取消会释放未提交占用，发送超时或送达未知时仍不重发。
+
 ## v4.0.0 (2026-12-10)
 
 ### 签到奖励

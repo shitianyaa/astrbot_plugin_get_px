@@ -72,7 +72,7 @@ from .plugin_api.settings import CHECKIN_SECTIONS, migrate_checkin_sections
 
 LOG_PREFIX = "[GetPx]"
 PLUGIN_NAME = "astrbot_plugin_get_px"
-PLUGIN_VERSION = "v4.0.0"
+PLUGIN_VERSION = "v4.1.0"
 WEB_INTERNAL_ERROR_MESSAGE = "服务内部错误，请稍后重试"
 
 CHECKIN_REGEX_PATTERN = r"^(?!/)签到$"
