@@ -302,7 +302,17 @@ class PluginWebApi:
         if service is None:
             return self._unavailable("安全策略尚未初始化")
         try:
-            return jsonify({"success": True, **await service.settings()})
+            cfg_bool = getattr(self.plugin, "_cfg_bool", None)
+            global_checkin_enabled = (
+                bool(cfg_bool("checkin_enabled", False)) if callable(cfg_bool) else False
+            )
+            return jsonify(
+                {
+                    "success": True,
+                    **await service.settings(),
+                    "global_checkin_enabled": global_checkin_enabled,
+                }
+            )
         except Exception as exc:
             return self.internal_error("读取安全策略", exc)
 

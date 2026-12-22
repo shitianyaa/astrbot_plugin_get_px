@@ -33,6 +33,24 @@ class QQBirthdayLookup:
     definitive: bool
 
 
+async def checkin_enabled_for_event(plugin, event: AstrMessageEvent) -> tuple[bool, str]:
+    """统一判断当前会话是否开启签到；兼容仅混入单个 mixin 的测试替身。"""
+    checker = getattr(plugin, "_is_checkin_enabled_for_event", None)
+    if callable(checker):
+        return await checker(event)
+    if not plugin._cfg_bool("checkin_enabled", False):
+        return False, "签到功能已关闭"
+    umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
+    safety = getattr(plugin, "safety_service", None)
+    if umo and safety is not None and hasattr(safety, "is_checkin_enabled"):
+        try:
+            if not await safety.is_checkin_enabled(umo):
+                return False, "当前会话未开启签到功能"
+        except ValueError:
+            pass
+    return True, ""
+
+
 class CheckinApplicationMixin:
     """Run the daily check-in flow and persist its content snapshot."""
 
@@ -91,9 +109,10 @@ class CheckinApplicationMixin:
         _flow_locked: bool = False,
     ):
         """Create or resend today's persisted check-in card."""
-        if not self._cfg_bool("checkin_enabled", True):
+        enabled, reason = await checkin_enabled_for_event(self, event)
+        if not enabled:
             if not silent_when_disabled:
-                yield event.plain_result("签到功能已关闭")
+                yield event.plain_result(reason)
             return
         if self.checkin_store is None:
             yield event.plain_result("签到数据尚未初始化，请稍后再试")
@@ -344,8 +363,15 @@ class CheckinApplicationMixin:
                         content.append(Plain(quota_line))
                 stage = "card_send"
                 submission_cancelled = None
+                delivery_meta: dict = {}
                 try:
-                    delivery_status = await send_once(event, content, context="feature=checkin")
+                    delivery_status = await send_once(
+                        event,
+                        content,
+                        context="feature=checkin",
+                        plugin=self,
+                        delivery_meta=delivery_meta,
+                    )
                 except DeliveryNotSubmitted:
                     raise
                 except asyncio.CancelledError as exc:
@@ -354,6 +380,15 @@ class CheckinApplicationMixin:
                     delivery_status = DeliveryStatus.UNKNOWN
                 if delivery_status is DeliveryStatus.FAILED:
                     raise RuntimeError("签到卡尚未提交")
+                set_extra = getattr(event, "set_extra", None)
+                if callable(set_extra):
+                    set_extra("get_px_checkin_delivery", delivery_status.value)
+                recent = getattr(self, "recent_artworks", None)
+                if recent is not None and delivery_meta.get("message_id"):
+                    recent.record_excluded_message(
+                        str(getattr(event, "unified_msg_origin", "") or ""),
+                        delivery_meta["message_id"],
+                    )
                 # 正常返回、超时或送达未知均不能撤销已提交背景。
                 claim_held = False
                 if not cache_hit:

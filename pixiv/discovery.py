@@ -299,9 +299,11 @@ class DiscoveryService:
 
     async def _page(self, state):
         # 先复制输入状态；超时或取消不消耗已发给调用方的游标。
-        stream = replace(state.stream)
-        if isinstance(stream, CandidateStream):
-            stream.target_results = list(stream.target_results)
+        stream = (
+            state.stream.clone()
+            if isinstance(state.stream, CandidateStream)
+            else replace(state.stream)
+        )
         buffer, seen, records = list(state.buffer), set(state.seen), []
         batches = 0
         while len(records) < state.limit and len(seen) < QUERY_RECORD_LIMIT:

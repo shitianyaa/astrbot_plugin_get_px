@@ -8,6 +8,7 @@ from astrbot.api import logger
 from astrbot.api.all import Image, Plain
 from astrbot.api.event import AstrMessageEvent
 
+from .application import checkin_enabled_for_event
 from .card import CardBackground, _file_to_data_url
 from .models import BOOST_PRODUCTS
 from .rules import boost_status_text
@@ -99,8 +100,9 @@ class CheckinShopMixin:
     """Shop catalog, purchases, theme selection and paid background refresh."""
 
     async def _handle_buy_checkin_boost(self, event: AstrMessageEvent, days: str):
-        if not self._cfg_bool("checkin_enabled", True):
-            yield event.plain_result("签到功能已关闭")
+        enabled, reason = await checkin_enabled_for_event(self, event)
+        if not enabled:
+            yield event.plain_result(reason)
             return
         if self.checkin_store is None:
             yield event.plain_result("签到数据尚未初始化，请稍后再试")
@@ -152,8 +154,9 @@ class CheckinShopMixin:
     async def _handle_buy_checkin_quota(
         self, event: AstrMessageEvent, count: str = "", *, _flow_locked: bool = False
     ):
-        if not self._cfg_bool("checkin_enabled", True):
-            yield event.plain_result("签到功能已关闭")
+        enabled, reason = await checkin_enabled_for_event(self, event)
+        if not enabled:
+            yield event.plain_result(reason)
             return
         if self.checkin_store is None:
             yield event.plain_result("签到数据尚未初始化，请稍后再试")
@@ -284,6 +287,9 @@ class CheckinShopMixin:
         return "\n".join(lines)
 
     async def _handle_checkin_themes(self, event: AstrMessageEvent) -> str:
+        enabled, reason = await checkin_enabled_for_event(self, event)
+        if not enabled:
+            return reason
         if self.checkin_store is None:
             return "签到数据尚未初始化，请稍后再试"
         user_id = str(event.get_sender_id() or "")
@@ -309,6 +315,9 @@ class CheckinShopMixin:
         return "\n".join(lines)
 
     async def _handle_checkin_theme_preview(self, event: AstrMessageEvent, value: str):
+        enabled, reason = await checkin_enabled_for_event(self, event)
+        if not enabled:
+            return event.plain_result(reason)
         theme = resolve_checkin_theme(value)
         if theme is None:
             return event.plain_result(
@@ -332,6 +341,9 @@ class CheckinShopMixin:
     async def _handle_buy_checkin_theme(
         self, event: AstrMessageEvent, value: str
     ) -> str:
+        enabled, reason = await checkin_enabled_for_event(self, event)
+        if not enabled:
+            return reason
         if self.checkin_store is None:
             return "签到数据尚未初始化，请稍后再试"
         theme = resolve_checkin_theme(value)
@@ -365,6 +377,9 @@ class CheckinShopMixin:
     async def _handle_select_checkin_theme(
         self, event: AstrMessageEvent, value: str
     ) -> str:
+        enabled, reason = await checkin_enabled_for_event(self, event)
+        if not enabled:
+            return reason
         if self.checkin_store is None:
             return "签到数据尚未初始化，请稍后再试"
         theme = resolve_checkin_theme(value)
@@ -389,8 +404,9 @@ class CheckinShopMixin:
         *,
         _flow_locked: bool = False,
     ):
-        if not self._cfg_bool("checkin_enabled", True):
-            yield event.plain_result("签到功能已关闭")
+        enabled, reason = await checkin_enabled_for_event(self, event)
+        if not enabled:
+            yield event.plain_result(reason)
             return
         if self.checkin_store is None:
             yield event.plain_result("签到数据尚未初始化，请稍后再试")
@@ -497,8 +513,15 @@ class CheckinShopMixin:
             content = [Plain(purchase.message), Image.fromFileSystem(str(card_path))]
             if background.pixiv_caption:
                 content.append(Plain(background.pixiv_caption))
+            delivery_meta: dict = {}
             try:
-                delivery_status = await send_once(event, content, context="feature=checkin_refresh")
+                delivery_status = await send_once(
+                    event,
+                    content,
+                    context="feature=checkin_refresh",
+                    plugin=self,
+                    delivery_meta=delivery_meta,
+                )
             except DeliveryNotSubmitted:
                 raise
             except asyncio.CancelledError:
@@ -509,6 +532,12 @@ class CheckinShopMixin:
                 raise
             if delivery_status is DeliveryStatus.FAILED:
                 raise RuntimeError("刷新签到卡尚未提交")
+            recent = getattr(self, "recent_artworks", None)
+            if recent is not None and delivery_meta.get("message_id"):
+                recent.record_excluded_message(
+                    str(getattr(event, "unified_msg_origin", "") or ""),
+                    delivery_meta["message_id"],
+                )
             claim_held = False
             if delivery_status in (DeliveryStatus.ACCEPTED, DeliveryStatus.TIMED_OUT, DeliveryStatus.UNKNOWN) and cache is None:
                 self.downloader.defer_cleanup(str(card_path))

@@ -140,7 +140,11 @@ Pages 后端规则写入配置；`image_index.sqlite3` 仅为黑名单保存辅�
 
 ## OneBot 图片发送
 
-`send_once()` 在 aiocqhttp 且事件存在 bot 时直接调用已有客户端的 call_action()，不另建连接。单图调用 send_group_msg/send_private_msg，合并转发调用 send_group_forward_msg/send_private_forward_msg，保留 self_id 路由。默认 file URI；构建或提交明确报文件／路径不存在（含 llbot 的“路径不存在”）、权限不足、ENOENT/copyfile 等读取问题时，记录本次异常和 file → base64 切换，再重建同一消息尝试一次。第二次失败也独立记录；发送超时优先分类，绝不触发换编码。其他平台继续使用框架链路。
+`send_once()` 在 aiocqhttp 且事件存在 bot 时默认直接调用已有客户端的 call_action()，不另建连接。单图调用 send_group_msg/send_private_msg，合并转发调用 send_group_forward_msg/send_private_forward_msg，保留 self_id 路由。默认 file URI；构建或提交明确报文件／路径不存在（含 llbot 的“路径不存在”）、权限不足、ENOENT/copyfile 等读取问题时，记录本次异常和 file → base64 切换，再重建同一消息尝试一次。第二次失败也独立记录；发送超时优先分类，绝不触发换编码。其他平台继续使用框架链路。
+
+开启 `runtime.onebot_use_framework_send` 后，指令、模型、签到卡和付费刷新在提交前选择 `event.send()`，先在构建阶段将图片（含合并转发节点内的图片）转为内存中的 base64 组件，再交给 AstrBot 路由。读取失败返回 `FAILED`，提交前取消抛出 `DeliveryNotSubmitted`，由调用方释放未提交占用。进入 `event.send()` 后的异常仍按超时或送达未知处理。不先提交直连请求，也不在框架报错后改走直连。该模式不等于协议端已修复。
+
+仅当 aiocqhttp 发送被判定超时、回包码为 1200 且诊断同时匹配 `NodeIKernelMsgService/sendMsg` 和 `onMsgInfoListUpdate`，才提示检查协议端。存在 self_id 时按客户端及账号在后台调用 `get_version_info`（2 秒超时，同一路由 10 分钟内至多一次）；识别到 NapCat 4.18.38 时提示已报告的升级案例。查询不发送图片、不记录完整回包、不参与扣费或送达判断；卸载时取消未完成的诊断。
 
 `onebot_image_transport` 已从 schema 和配置映射移除，真实 AstrBot 加载时按 schema 先裁剪旧键，运行时不依赖其存在。`_cleanup_retired_transport_config()` 只处理未经框架裁剪的残留配置（例如直接传入 dict），删除后尝试保存，保存失败恢复原值；不承担框架裁剪前的迁移，也不能恢复已被裁剪的值。
 
@@ -148,7 +152,7 @@ Pages 后端规则写入配置；`image_index.sqlite3` 仅为黑名单保存辅�
 
 每日签到（`checkin/application.py`）和付费背景刷新（`checkin/shop.py`）复用 `send_once()`。正常返回或发送超时均继续完成背景使用记录，不补发纯文字，不撤销背景持久化、卡片缓存或去重占用。送达未知或提交期间取消保留已保存背景、卡片及 pending，不写发送成功记录、不补发；`DeliveryNotSubmitted` 表示构建期取消，仍传播取消并释放未提交资源。签到卡在当天缓存中保留，不使用普通 /p 临时文件的 600 秒删除策略；付费刷新未启用卡片缓存时，`ACCEPTED`、超时、未知或提交期间取消的渲染文件交给下载器延迟清理；这是框架 T2I 临时产物，不纳入插件 temp/get_px_* 的重启清理恢复，存活时间仍受框架临时目录策略影响。仅编码时读取的背景源下载文件仍正常清理，不影响已内联的背景与卡片。
 
-明确文件读取失败时使用共享的 file → base64 重试和脱敏诊断日志；发送日志使用 `feature=checkin/checkin_refresh` 标识来源，不在共享发送层声明扣费。确定构建失败保留原来的纯文字回退与清理流程；构建期取消只释放资源并传播取消。奖励在签到写入时发放，付费刷新在发送前完成购买，均不因发送超时回滚。签到测试预览、主题预览及日历发送不在这条持久化卡片流程内。
+默认直连模式下，明确文件读取失败时使用共享的 file → base64 重试和脱敏诊断日志；发送日志使用 `feature=checkin/checkin_refresh` 标识来源，不在共享发送层声明扣费。确定构建失败保留原来的纯文字回退与清理流程；构建期取消只释放资源并传播取消。奖励在签到写入时发放，付费刷新在发送前完成购买，均不因发送超时回滚。签到测试预览、主题预览及日历发送不在这条持久化卡片流程内。
 
 ## 下载临时目录
 
@@ -174,11 +178,13 @@ initialize 获取插件数据目录后，将 `data_dir / "temp"` 注入共享 Im
 
 `main.py` 注册 `/p`、`/pd`、`/pr` 并转交 `pixiv/commands.py`。指令和模型工具均交给 `SearchMixin._execute_search()`，明确 Pixiv 模式由共享入口创建 `CandidateStream`；普通抽图使用 `SourceRequest` 保留选定来源和真实 Pixiv 续页位置，Lolicon 仅有限重抽。作品流、下载、发送和结算共用，模型会话和任务协调继续留在 tools/。
 
-`tools/service.py` 的 `ImageToolService` 统一注册 `get_px_image`、`get_px_context` 及公开查询工具 `get_px_artworks`、`get_px_users`，`skills/get-px-image/SKILL.md` 提供随包调用说明。`main.py` 在初始化后注册工具，卸载时先停用工具、取消并等待在途调用完成结算与清理，再关闭领域资源；生命周期检查覆盖工具解绑。
+`tools/service.py` 的 `ImageToolService` 统一注册 4 个常驻取图与查询工具（`get_px_image`、`get_px_context`、`get_px_artworks` 含 `mode=recent`、`get_px_users`），并在全局 `checkin_enabled` 开启时额外注册 2 个签到与商店工具（`get_px_checkin_info`、`get_px_checkin`），由 `skills/get-px-image/SKILL.md` 与 `skills/get-px-checkin/SKILL.md` 提供随包调用说明。`main.py` 在初始化后注册工具，卸载时先停用工具、取消并等待在途调用完成结算与清理，再关闭领域资源；生命周期检查覆盖工具解绑。
+
+普通发图（`/p`、`/pd`、`/pr`、`get_px_image`，明确排除签到卡、刷新背景和日历）将公开作品摘要写入 `pixiv/recent.py` 的会话内存缓冲（支持 `Reply` 消息 ID 与文本 ID 反查），并由 `get_px_image` 回传 `artworks` 摘要；`author` 模式支持 `seed_artwork`/`seed_page`/`prefer_same_artwork_pages`，优先发送同作品未发页，不足时按原图标签重叠度优先回退同作者其他作品。
 
 `SearchMixin._execute_search()` 是命令与工具的共享入口，按钱包用户ID登记收费取图进行中标记，持有到结算清理结束；同用户跨消息重入直接返回busy，不排队、不占模型名额，免费及其他用户不拦截。异常和取消仍在收尾完成后释放。该入口委托 `SearchExecution.run()` 完成本次请求；`_handle_search()` 只向命令展示结果消息。`SearchExecution` 将数量／余额／安全准备、候选获取、选图下载、消息发送、结算清理分为独立方法，用单次请求对象显式保存文件、去重占用与送达状态，取消后仍等待占用及结算收尾。`SearchResult` 记录下载、各送达状态、结算和中断事实，不暴露图片路径、直链或正常账单。`ImageSelection` 只在工具请求中生效，先筛候选尺寸，再核对下载文件头，大小限制与管理员限制取较小值。普通命令以图源游标选择起始位置，请求内通过 SourceRequest 保留真实 Pixiv 续页位置；公开查询使用独立内存游标，不推进命令游标。
 
-工具从事件取得当前用户和会话，不接受目标会话或安全策略参数；校验完整 UMO 后解析当前命名分组。`get_px_context` 返回 `allow_r18` 和全局 `keyword_match_mode`，不返回屏蔽词、关联会话清单或安全编辑能力；已删除 `builtin_terms_enabled`。查询游标绑定实际规则，规则变化后失效；发送重新解析规则。状态查询不建档、不预留金币，免费时 `balance` 和 `affordable_count` 为 null，不读取钱包。
+工具从事件取得当前用户和会话，不接受目标会话或安全策略参数；校验完整 UMO 后解析当前特别分组。`get_px_context` 返回 `allow_r18`、`checkin_enabled` 和全局 `keyword_match_mode`，不返回屏蔽词、关联会话清单或安全编辑能力；已删除 `builtin_terms_enabled`。查询游标绑定实际规则，规则变化后失效；发送重新解析规则。状态查询不建档、不预留金币，免费时 `balance` 和 `affordable_count` 为 null，不读取钱包。
 
 `tools/requests.py` 通过事件 extra 保存按规范化查询和筛选条件区分的任务结果，同任务执行中或已有提交结果时复用；count及发送方式不产生新的任务。不同任务串行执行，首次发送统一限频准入，已提交／已受理／送达未知的张数共同消耗本消息 max_count 名额。确定未提交的任务可在剩余预算内重试；结果投影和guidance由tools/results.py维护，领域SearchResult仅保存事实。工具选图等待预算来自框架超时，预留一半（最多 30 秒）给发送、结算及清理，首轮取源也受限；命令沿用原预算。发送后的结算和清理受 shield 保护，重复取消仍等待收尾；正常返回、受理、超时沿用既有收费规则，未知送达不补发。正常工具账单只记日志，配置上限截断、余额不足缩减或跨低余额阈值时返回提醒。
 
@@ -186,7 +192,7 @@ initialize 获取插件数据目录后，将 `data_dir / "temp"` 注入共享 Im
 
 ## 模型公开查询与发送
 
-四个原生工具由同一个服务注册与关闭。默认取图保留配置的图源优先级；明确模式通过领域作品流获取候选，再进入共享下载、发送、结算和清理链路。榜单、搜索、作者和关联作品保持上游顺序；指定作品忽略完成历史，但与其他普通取图共享同会话、作品页的在途占用。失败释放未提交占用，送达未知保留占用。
+上述原生工具由同一个服务注册与关闭。默认取图保留配置的图源优先级；明确模式通过领域作品流获取候选，再进入共享下载、发送、结算和清理链路。榜单、搜索、作者和关联作品保持上游顺序；指定作品忽略完成历史，但与其他普通取图共享同会话、作品页的在途占用。失败释放未提交占用，送达未知保留占用。
 
 `pixiv/usage.py` 维护图片使用记录的查询、原子占用及固定窗口，`index.py` 负责连接、锁及调用。新记录按 normal/checkin 业务分类写入，按对应业务及当前窗口读取。普通历史和pending为滚动10分钟，签到对应记录保留最近2个北京时间自然日，彼此独立；分页位置分别保存但统一保留滚动24小时，读取和推进先排除过期起点，并复用索引清理删除闲置过期行；已受理／超时／未知占用也在对应窗口到期时失效。会话内按作品页共享，PID与PID:0视为首张，其他页独立。分页键增加normal/checkin前缀，旧共享游标不读取、不迁入；查询和推进均检查窗口。原子占用仍使用BEGIN IMMEDIATE；分页表增加page_params列保存真实上游续页参数，旧整数位置兼容读取。
 

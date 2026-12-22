@@ -5,6 +5,7 @@ import json
 import os
 import re
 import time
+from copy import deepcopy
 from enum import Enum
 from pathlib import Path
 
@@ -22,6 +23,20 @@ class DeliveryStatus(Enum):
 
 class DeliveryNotSubmitted(asyncio.CancelledError):
     """消息尚未提交时取消；调用方应释放图片占用并继续传播取消。"""
+
+
+async def _prepare_native_images(content: list) -> None:
+    """原地替换消息副本中的图片，保留合并转发节点的其他属性。"""
+    for index, item in enumerate(content):
+        if isinstance(item, Image):
+            encoded = await item.convert_to_base64()
+            if not encoded:
+                raise ValueError("OneBot 图片内容为空")
+            content[index] = Image.fromBase64(encoded)
+        elif isinstance(item, Node):
+            await _prepare_native_images(item.content)
+        elif isinstance(item, Nodes):
+            await _prepare_native_images(item.nodes)
 
 
 async def _onebot_segments(content: list, transport: str) -> list[dict]:
@@ -182,12 +197,89 @@ def _is_file_read_error(error: Exception) -> bool:
     ) or bool(re.search(r"\b(?:file|path)\s+(?:not\s+found|does\s+not\s+exist)\b", text))
 
 
-async def send_once(event, content: list, *, context: str) -> DeliveryStatus:
-    """路径读取失败才换编码；超时按已发送结算，不重复提交。"""
+class OneBotDiagnostics:
+    """仅在 QQ 发送回执超时时后台核对版本，不阻塞结算或再次发送。"""
+
+    def __init__(self) -> None:
+        self._tasks: set[asyncio.Task] = set()
+        self._cooldown: dict[tuple[int, str], float] = {}
+        self._closed = False
+
+    def check_version(self, event) -> None:
+        if self._closed:
+            return
+        try:
+            bot = event.bot
+            self_id = str(event.get_self_id() or "")
+        except Exception as exc:
+            logger.debug(f"[GetPx] 跳过协议端诊断: error_type={type(exc).__name__}")
+            return
+        key = (id(bot), self_id)
+        now = time.monotonic()
+        if not self_id or now < self._cooldown.get(key, 0):
+            return
+        self._cooldown = {k: end for k, end in self._cooldown.items() if end > now}
+        self._cooldown[key] = now + 600
+        task = asyncio.create_task(self._probe(bot, self_id))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    @staticmethod
+    async def _probe(bot, self_id: str) -> None:
+        try:
+            result = await asyncio.wait_for(
+                bot.call_action("get_version_info", self_id=self_id), timeout=2.0
+            )
+        except Exception as exc:
+            logger.debug(f"[GetPx] 协议端版本查询失败: error_type={type(exc).__name__}")
+            return
+        if not isinstance(result, dict):
+            return
+        name = result.get("app_name")
+        version = result.get("app_version")
+        if not isinstance(name, str) or name.lower() not in {"napcat", "napcat.onebot"}:
+            return
+        if version in ("4.18.38", "v4.18.38"):
+            logger.warning(
+                "[GetPx] 检测到 NapCat 4.18.38 图片发送回执超时，"
+                "建议升级协议端（反馈中 4.18.42 已恢复）: issue=36 retry=no"
+            )
+
+    async def close(self) -> None:
+        self._closed = True
+        tasks = tuple(self._tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._cooldown.clear()
+
+
+def _is_qq_receipt_timeout(exc: Exception) -> bool:
+    # 仅在已经判为超时后调用；1200 还可能代表其他协议错误。
+    result = getattr(exc, "result", None)
+    if not isinstance(result, dict) or result.get("retcode") not in (1200, "1200"):
+        return False
+    text = _error_text(exc)
+    return "NodeIKernelMsgService/sendMsg" in text and "onMsgInfoListUpdate" in text
+
+
+async def send_once(
+    event,
+    content: list,
+    *,
+    context: str,
+    plugin=None,
+    delivery_meta: dict | None = None,
+) -> DeliveryStatus:
+    """发送前选定路径；仅直连明确读取失败才换编码，不因超时重发。"""
     started = time.monotonic()
-    direct = (
+    onebot = (
         getattr(event, "get_platform_name", lambda: "")() == "aiocqhttp"
         and getattr(event, "bot", None) is not None
+    )
+    direct = onebot and not (
+        plugin is not None and plugin._cfg_bool("onebot_use_framework_send", False)
     )
     transport = "file" if direct else "astrbot"
     while True:
@@ -196,6 +288,10 @@ async def send_once(event, content: list, *, context: str) -> DeliveryStatus:
             if direct:
                 action, params = await _onebot_request(event, content, transport)
             else:
+                # 原生适配器在 send 内才读图，先固定载荷才能区分构建失败与送达未知。
+                if onebot:
+                    content = deepcopy(content)
+                    await _prepare_native_images(content)
                 message = event.chain_result(content)
         except asyncio.CancelledError as exc:
             raise DeliveryNotSubmitted() from exc
@@ -224,7 +320,18 @@ async def send_once(event, content: list, *, context: str) -> DeliveryStatus:
                 duration_ms=int((time.monotonic() - started) * 1000),
             )
             if status is DeliveryStatus.TIMED_OUT:
-                logger.warning(f"[GetPx] 发图超时停止重试: {attempt_context} delivery_status=timed_out retry=no")
+                hint = ""
+                if onebot and _is_qq_receipt_timeout(exc):
+                    hint = " QQ 发送回执超时，请核对协议端版本（见 #36）。"
+                    if direct:
+                        hint += "可在运行参数中试用 AstrBot 原生发图。"
+                    diagnostics = getattr(plugin, "_onebot_diagnostics", None)
+                    if diagnostics is not None:
+                        diagnostics.check_version(event)
+                logger.warning(
+                    f"[GetPx] 发图超时停止重试: {attempt_context} "
+                    f"delivery_status=timed_out retry=no{hint}"
+                )
                 return status
             if direct and transport == "file" and _is_file_read_error(exc):
                 transport = "base64"
@@ -236,6 +343,11 @@ async def send_once(event, content: list, *, context: str) -> DeliveryStatus:
             return DeliveryStatus.UNKNOWN
         status = DeliveryStatus.CONFIRMED
         message_id = receipt.get("message_id") if direct and isinstance(receipt, dict) else None
+        if delivery_meta is not None and (
+            (type(message_id) is int and message_id != 0)
+            or (isinstance(message_id, str) and message_id.strip())
+        ):
+            delivery_meta["message_id"] = str(message_id).strip()
         if direct and transport == "file" and not (
             (type(message_id) is int and message_id != 0)
             or (isinstance(message_id, str) and message_id.strip())

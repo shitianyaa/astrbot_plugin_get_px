@@ -10,7 +10,14 @@ export function splitLines(value) {
 }
 
 export function createGroupDraft(group = {}) {
-  return { group_id: group.group_id || "", name: group.name || "", sessions: [...(group.sessions || [])], allow_r18: group.allow_r18 === true, custom_terms: [...(group.custom_terms || [])] };
+  return {
+    group_id: group.group_id || "",
+    name: group.name || "",
+    sessions: [...(group.sessions || [])],
+    allow_r18: group.allow_r18 === true,
+    checkin_enabled: group.checkin_enabled !== false,
+    custom_terms: [...(group.custom_terms || [])],
+  };
 }
 
 export function validateGroupDraft(draft, groups) {
@@ -23,9 +30,24 @@ export function validateGroupDraft(draft, groups) {
   return draft;
 }
 
+export function checkinBadgeInfo(group, globalCheckinEnabled) {
+  const globalOn = globalCheckinEnabled !== false;
+  const groupOn = group?.checkin_enabled !== false;
+  if (!groupOn) return { label: "签到关闭", muted: true };
+  if (!globalOn) return { label: "签到 · 全局已关", muted: true };
+  return { label: "签到开启", muted: false };
+}
+
+export function checkinHintText(globalCheckinEnabled) {
+  if (globalCheckinEnabled === false) {
+    return "当前全局签到已关闭，此设置暂不生效；开启全局签到后生效。";
+  }
+  return "默认开启，仅在全局签到开启时生效；关闭后本组会话停用签到与商店且取图免扣金币。";
+}
+
 export function mountSafety({ apiGet, apiPost, escapeHtml, showToast, confirmAction, onChange }) {
   const $ = id => document.getElementById(id);
-  let settings = { safety_groups: [], global_safety_terms: [], keyword_match_mode: "宽松" };
+  let settings = { safety_groups: [], global_safety_terms: [], keyword_match_mode: "宽松", global_checkin_enabled: true };
   let draft = null, baseline = null, busy = false, trigger = null;
   let loadSequence = 0, restoreTrigger = true;
   let termsSaving = false;
@@ -51,7 +73,7 @@ export function mountSafety({ apiGet, apiPost, escapeHtml, showToast, confirmAct
   });
   $("keywordMatchMode").replaceChildren(modeSelect);
   const dirty = () => draft && JSON.stringify(readDraft()) !== JSON.stringify(baseline);
-  const readDraft = () => ({ ...draft, name: $("safetyGroupName").value.trim(), sessions: splitLines($("safetyGroupSessions").value), allow_r18: $("safetyGroupR18").checked, custom_terms: splitLines($("safetyGroupTerms").value) });
+  const readDraft = () => ({ ...draft, name: $("safetyGroupName").value.trim(), sessions: splitLines($("safetyGroupSessions").value), allow_r18: $("safetyGroupR18").checked, checkin_enabled: $("safetyGroupCheckin") ? $("safetyGroupCheckin").checked : true, custom_terms: splitLines($("safetyGroupTerms").value) });
   function mode() {
     modeSelect.value = settings.keyword_match_mode;
     $("keywordModeHint").textContent = modeHints[settings.keyword_match_mode];
@@ -63,7 +85,10 @@ export function mountSafety({ apiGet, apiPost, escapeHtml, showToast, confirmAct
     $("policyCount").textContent = String(settings.safety_groups.length);
     const query = $("policySearch").value.trim().toLocaleLowerCase();
     const groups = settings.safety_groups.filter(group => `${group.name} ${group.sessions.join(" ")}`.toLocaleLowerCase().includes(query));
-    $("policyList").innerHTML = groups.map(group => `<button type="button" class="safety-group-card" data-edit-group="${escapeHtml(group.group_id)}"><strong>${escapeHtml(group.name)}</strong><span class="safety-rating ${group.allow_r18 ? "sensitive" : ""}">${group.allow_r18 ? "允许 R18" : "仅普通分级"}</span><span>${group.sessions.length} 个会话 · ${group.custom_terms.length} 个附加关键词</span><small>${group.sessions.length ? escapeHtml(group.sessions[0]) : "尚未关联会话"}</small></button>`).join("") || '<div class="empty">暂无匹配分组。未分组会话仍遵循全局规则，R18 关闭。</div>';
+    $("policyList").innerHTML = groups.map(group => {
+      const checkinBadge = checkinBadgeInfo(group, settings.global_checkin_enabled);
+      return `<button type="button" class="safety-group-card" data-edit-group="${escapeHtml(group.group_id)}"><strong>${escapeHtml(group.name)}</strong><span class="safety-badges"><span class="safety-rating ${group.allow_r18 ? "sensitive" : ""}">${group.allow_r18 ? "允许 R18" : "仅普通分级"}</span><span class="safety-rating ${checkinBadge.muted ? "muted" : ""}">${checkinBadge.label}</span></span><span>${group.sessions.length} 个会话 · ${group.custom_terms.length} 个附加关键词</span><small>${group.sessions.length ? escapeHtml(group.sessions[0]) : "尚未关联会话"}</small></button>`;
+    }).join("") || '<div class="empty">暂无匹配分组。未分组会话仍遵循全局规则，R18 关闭，全局签到开启时默认允许签到。</div>';
     setTermsBusy(termsSaving);
   }
   function setTermsBusy(value) {
@@ -103,10 +128,12 @@ export function mountSafety({ apiGet, apiPost, escapeHtml, showToast, confirmAct
     $("safetyGroupName").value = draft.name;
     $("safetyGroupSessions").value = draft.sessions.join("\n");
     $("safetyGroupR18").checked = draft.allow_r18;
+    if ($("safetyGroupCheckin")) $("safetyGroupCheckin").checked = draft.checkin_enabled;
+    if ($("safetyGroupCheckinHint")) $("safetyGroupCheckinHint").textContent = checkinHintText(settings.global_checkin_enabled);
     $("safetyGroupTerms").value = draft.custom_terms.join("\n");
     $("safetyGroupError").textContent = "";
     $("safetyGroupDelete").hidden = !draft.group_id;
-    $("safetyGroupTitle").textContent = draft.group_id ? "编辑安全分组" : "新建安全分组";
+    $("safetyGroupTitle").textContent = draft.group_id ? "编辑特别分组" : "新建特别分组";
     dialog.showModal();
     $("safetyGroupName").focus();
   }
@@ -173,12 +200,12 @@ export function mountSafety({ apiGet, apiPost, escapeHtml, showToast, confirmAct
       restoreTrigger = false;
       await closeDialog(dialog);
       focusGroup(savedGroup.group_id);
-      showToast("安全分组已保存");
+      showToast("特别分组已保存");
     } catch (error) { if (dialog.open) $("safetyGroupError").textContent = error.message; else showToast(error.message, "error"); }
     finally { setBusy(false); }
   });
   $("safetyGroupDelete").addEventListener("click", async () => {
-    if (busy || !await confirmAction("删除安全分组", "该组会话将恢复全局规则并关闭 R18，确认删除吗？")) return;
+    if (busy || !await confirmAction("删除特别分组", "该组会话将恢复全局规则、关闭 R18 并恢复默认签到状态，确认删除吗？")) return;
     setBusy(true, "remove");
     try {
       const groupId = draft.group_id;
@@ -187,10 +214,16 @@ export function mountSafety({ apiGet, apiPost, escapeHtml, showToast, confirmAct
       restoreTrigger = false;
       await closeDialog(dialog);
       focusGroup();
-      showToast("安全分组已删除");
+      showToast("特别分组已删除");
     }
     catch (error) { if (dialog.open) $("safetyGroupError").textContent = error.message; else showToast(error.message, "error"); }
     finally { setBusy(false); }
   });
-  return { reload };
+  function setGlobalCheckinEnabled(enabled) {
+    ++loadSequence;
+    settings.global_checkin_enabled = Boolean(enabled);
+    if ($("safetyGroupCheckinHint")) $("safetyGroupCheckinHint").textContent = checkinHintText(settings.global_checkin_enabled);
+    render();
+  }
+  return { reload, setGlobalCheckinEnabled };
 }

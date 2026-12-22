@@ -1,4 +1,4 @@
-"""四个模型工具的说明与独立参数定义；每次构造返回新字典。"""
+"""模型工具的说明与独立参数定义；每次构造返回新字典。"""
 
 from copy import deepcopy
 
@@ -38,7 +38,22 @@ QUERY_PROPERTIES = {
     },
     "user_id": {
         "type": "string",
-        "description": "仅author，明确的Pixiv作者ID。名称先用get_px_users查询，同名不擅自选择。",
+        "description": "仅author，明确的Pixiv作者ID（与seed_artwork至少填一个）。名称先用get_px_users查询，同名不擅自选择。",
+    },
+    "seed_artwork": {
+        "type": "string",
+        "description": "仅author可选：种子作品ID或标准Pixiv作品链接。提供后优先取该作品的其余未发页，没有或不够时自动按标签相关度优先回退到该作者的其他作品；可省略user_id由种子作品自动解析作者。",
+    },
+    "seed_page": {
+        "type": "integer",
+        "minimum": 1,
+        "default": 1,
+        "description": "仅author搭配seed_artwork：刚发过的种子作品页码（从1开始），用于跳过已发页。",
+    },
+    "prefer_same_artwork_pages": {
+        "type": "boolean",
+        "default": True,
+        "description": "仅author搭配seed_artwork：默认true先发同作品其他页再回退作者其他图；用户明确不要同一作品差分时传false。",
     },
     "illust_id": {
         "type": "string",
@@ -177,6 +192,7 @@ IMAGE_DESCRIPTION = (
     "日榜ranking_mode=day，周榜week，月榜month，保留上游榜单顺序。"
     "指定作品数量由targets决定；"
     "直接发送明确Pixiv列表模式保持上游顺序并按现有去重选取。"
+    "发图成功后结果会附带artworks公开摘要（含id、page、page_count、author、tags）；用户追问同作者或同类型时可直接用mode=author搭配seed_artwork/seed_page优先发同作品其余页再自动回退该作者同类型其他图。"
 )
 
 CONTEXT_DESCRIPTION = (
@@ -187,11 +203,12 @@ CONTEXT_DESCRIPTION = (
 )
 
 ARTWORKS_DESCRIPTION = (
-    "仅查询公开作品详情或候选元数据，不发图、不扣费、不下载、不占用图片使用记录，也不按已发送历史排除候选。"
+    "仅查询公开作品详情、候选元数据，或反查当前消息引用／本会话最近一次普通发图摘要（mode=recent），不发图、不扣费、不下载、不占用图片使用记录，也不按已发送历史排除候选。"
     "用户直接要图时优先get_px_image；"
+    "用户对/p发出的图或较早消息中的图追问画师、作品信息或要求发送同作者/同类型图时，先用mode=recent（不含签到卡、刷新背景、签到日历，也不识别外部陌生图片）。"
     "用户要挑热门图时先查候选热度再选定作品发送；"
     "只有要挑选或查信息才列候选。"
-    "支持相同取图模式；"
+    "支持与发图相同的模式外加recent；"
     "搜索文本传tag，可按标签或标题/简介匹配；默认按发布时间倒序，不支持服务端热门排序。"
     "可组合模式条件、尺寸筛选、limit及include_stats；返回字段固定，不接受fields参数。"
     "include_stats仅补查统计，不改变顺序；未指定热度指标时以已知收藏数为主，点赞和浏览辅助，不编造综合评分。"
@@ -208,6 +225,67 @@ USERS_DESCRIPTION = (
     "用户已明确要发图且得到明确ID后，才用get_px_image的author模式发送；只查询身份时不发图。"
     "需要插件配置Pixiv认证。"
 )
+
+CHECKIN_INFO_DESCRIPTION = (
+    "只读查询签到系统信息，不自动建档、不签到、不扣费，遵守全局与特别分组签到开关。"
+    "scope=status查当前用户签到状态、金币、好感度、主题、称号、成就、生日、加持及万象画卷额度；"
+    "scope=ranking查当前群聊排行（today/month/streak/total，仅群聊可用，可用ranking_type和limit）；"
+    "scope=shop查商店商品目录、定价、主题拥有状态及万象画卷额度。"
+    "不执行购买或扣币；用户想购买或更换主题/称号/生日时引导使用对应指令。"
+)
+
+CHECKIN_DESCRIPTION = (
+    "执行签到动作并发图，遵守全局与特别分组签到开关及幂等/单次提交语义；不要在同条消息内对同一动作重复调用。"
+    "action=checkin（默认）仅在用户明确要求每日签到/打卡时执行今日签到并发签到卡；"
+    "action=calendar仅在用户明确要求查看签到日历时生成并发月度日历图（不签到、不扣费，可选month=YYYY-MM）。"
+)
+
+
+def checkin_info_parameters():
+    return {
+        "type": "object",
+        "properties": {
+            "scope": {
+                "type": "string",
+                "enum": ["status", "ranking", "shop"],
+                "description": "查询范围：status个人签到状态、ranking当前群签到排行、shop商店目录与定价。",
+            },
+            "ranking_type": {
+                "type": "string",
+                "enum": ["today", "month", "streak", "total"],
+                "default": "today",
+                "description": "仅scope=ranking：today今日签到、month本月签到、streak连续签到、total累计签到。",
+            },
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 20,
+                "default": 10,
+                "description": "仅scope=ranking：最多返回的排名条目数，默认10。",
+            },
+        },
+        "required": ["scope"],
+        "additionalProperties": False,
+    }
+
+
+def checkin_parameters():
+    return {
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["checkin", "calendar"],
+                "default": "checkin",
+                "description": "checkin（默认）执行今日每日签到并发签到卡；calendar仅生成并发月度签到日历图（不签到、不扣费）。",
+            },
+            "month": {
+                "type": "string",
+                "description": "仅action=calendar可选：目标月份 YYYY-MM（如 2026-12），省略默认当前北京时间月份；不支持未来月份。",
+            },
+        },
+        "additionalProperties": False,
+    }
 
 
 def image_parameters():
@@ -231,6 +309,8 @@ def artwork_parameters():
             + "。不下载或检查实际文件。"
         )
     properties.update(deepcopy(ARTWORK_QUERY_OPTIONS))
+    properties["mode"]["enum"] = [*MODES, "recent"]
+    properties["mode"]["description"] += " recent仅查询工具支持：反查引用消息或本会话最近普通发图摘要（不含签到卡），此时仅可搭配limit（1-10）。"
     return {"type": "object", "properties": properties, "additionalProperties": False}
 
 

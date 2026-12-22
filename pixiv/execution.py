@@ -19,6 +19,7 @@ from .delivery import (
     send_once,
 )
 from .downloader import cleanup
+from .recent import summarize_sent_artwork
 from .search_result import SearchResult
 from .selection import ImageSelection
 from .client import SourceRequest
@@ -114,9 +115,12 @@ class SearchExecution:
         self.result = self.result if self.result is not None else SearchResult(1)
         self.sender_id = str(self.event.get_sender_id() or "")
         self.unit_cost = self.plugin._p_unit_cost()
-        charge_requested = self.unit_cost > 0 and self.plugin._cfg_bool(
-            "checkin_enabled", True
-        )
+        checker = getattr(self.plugin, "_is_checkin_enabled_for_event", None)
+        if callable(checker):
+            checkin_active, _ = await checker(self.event)
+        else:
+            checkin_active = self.plugin._cfg_bool("checkin_enabled", False)
+        charge_requested = self.unit_cost > 0 and checkin_active
         self.wallet = getattr(self.plugin, "checkin_store", None)
         self.charging = charge_requested and self.wallet is not None
         self.max_count = self.plugin._cfg_int("max_count", 5, 1, MAX_IMAGE_COUNT)
@@ -580,9 +584,16 @@ class SearchExecution:
     async def _deliver_images(self, content, images, *, context: str):
         """按实际提交阶段维护计费、去重占用和文件读取窗口。"""
         ids = {str(illust["id"]) for illust, *_ in images if illust.get("id")}
+        delivery_meta: dict = {}
         try:
             self.result.submission_started = True
-            status = await send_once(self.event, content, context=context)
+            status = await send_once(
+                self.event,
+                content,
+                context=context,
+                plugin=self.plugin,
+                delivery_meta=delivery_meta,
+            )
         except DeliveryNotSubmitted:
             self.result.submission_started = any(
                 n for state, n in self.result.delivery.items() if state != "failed"
@@ -606,6 +617,27 @@ class SearchExecution:
         )
         for item_id in ids:
             self._target_status(item_id, status.value)
+        if status is not DeliveryStatus.FAILED:
+            start_idx = len(self.result.artworks) + 1
+            batch_summaries = [
+                summarize_sent_artwork(illust, index=start_idx + offset)
+                for offset, (illust, *_rest) in enumerate(images)
+            ]
+            self.result.artworks.extend(batch_summaries)
+            recent = getattr(self.plugin, "recent_artworks", None)
+            if recent is not None and batch_summaries:
+                session = str(getattr(self.event, "unified_msg_origin", "") or "").strip()
+                mid = delivery_meta.get("message_id")
+                recent.record(
+                    session,
+                    batch_summaries,
+                    message_ids=(mid,) if mid else (),
+                    safety_identity=(
+                        self.policy.cache_identity()
+                        if getattr(self, "policy", None) is not None
+                        else None
+                    ),
+                )
         if status is DeliveryStatus.UNKNOWN:
             self._retain_unknown(ids, images)
         if status in (

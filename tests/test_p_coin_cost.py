@@ -416,11 +416,13 @@ def test_retired_transport_config_is_removed_with_save_rollback(save_fails):
 @pytest.mark.parametrize("forward", [False, True])
 @pytest.mark.parametrize("outcome", [
     "confirmed", "failed", "timed_out", "protocol_timeout", "unknown", "cancelled",
-    "empty_receipt", "build_cancelled",
+    "empty_receipt", "build_cancelled", "framework", "framework_timeout",
+    "framework_failed", "framework_build_cancelled",
 ])
 async def test_delivery_state_controls_charge_pending_and_file_lifetime(tmp_path, forward, outcome):
     import asyncio
     from PIL import Image
+    from astrbot.api.message_components import Image as ImageSegment, Nodes
     from astrbot_plugin_get_px.pixiv.downloader import ImageDownloader
     from astrbot_plugin_get_px.pixiv.index import ImageIndexStore
 
@@ -441,7 +443,16 @@ async def test_delivery_state_controls_charge_pending_and_file_lifetime(tmp_path
     event = _FlowEvent(platform="aiocqhttp")
     event.get_group_id = lambda: "456"
     event.bot = Mock(call_action=AsyncMock(return_value={"message_id": 123}))
-    if outcome == "timed_out":
+    expected_files = [ImageSegment.fromBytes(path.read_bytes()).file for path in paths]
+    if outcome.startswith("framework"):
+        harness.config["onebot_use_framework_send"] = True
+
+        async def framework_send(payload):
+            if isinstance(payload, list) and outcome == "framework_timeout":
+                raise TimeoutError()
+
+        event.send = AsyncMock(side_effect=framework_send)
+    elif outcome == "timed_out":
         event.bot.call_action.side_effect = TimeoutError()
     elif outcome == "protocol_timeout":
         from aiocqhttp.exceptions import ActionFailed
@@ -455,7 +466,20 @@ async def test_delivery_state_controls_charge_pending_and_file_lifetime(tmp_path
     scope = harness._event_scope(event)
     ids = {str(i) for i in range(1, count + 1)}
     try:
-        if outcome in ("failed", "build_cancelled"):
+        if outcome in ("framework_failed", "framework_build_cancelled"):
+            error = FileNotFoundError() if outcome == "framework_failed" else asyncio.CancelledError()
+            # 合并转发直到最后一张才失败，整条消息都不应提交。
+            with patch.object(ImageSegment, "convert_to_base64", new_callable=AsyncMock,
+                              side_effect=["Zmlyc3Q="] * (count - 1) + [error]) as convert:
+                if outcome == "framework_failed":
+                    await _run_search(harness, event, str(count))
+                else:
+                    with pytest.raises(asyncio.CancelledError):
+                        await _run_search(harness, event, str(count))
+                assert convert.await_count == count
+            event.send.assert_not_awaited()
+            event.bot.call_action.assert_not_awaited()
+        elif outcome in ("failed", "build_cancelled"):
             error = asyncio.CancelledError() if outcome == "build_cancelled" else ValueError("invalid payload")
             with patch("astrbot_plugin_get_px.pixiv.delivery._onebot_request", side_effect=error):
                 if outcome == "failed":
@@ -472,11 +496,26 @@ async def test_delivery_state_controls_charge_pending_and_file_lifetime(tmp_path
         else:
             await _run_search(harness, event, str(count))
         held = await index.get_used_illust_ids(scope, "lolicon:random")
-        assert held == (set() if outcome in ("failed", "build_cancelled") else ids)
-        uncertain = outcome in ("empty_receipt", "timed_out", "protocol_timeout", "unknown", "cancelled")
+        unsubmitted = outcome in ("failed", "build_cancelled", "framework_failed", "framework_build_cancelled")
+        assert held == (set() if unsubmitted else ids)
+        uncertain = outcome in ("empty_receipt", "timed_out", "protocol_timeout", "unknown", "cancelled", "framework_timeout")
         assert all(path.exists() is uncertain for path in paths)
         assert len(downloader._cleanup_tasks) == (count if uncertain else 0)
-        if outcome in ("confirmed", "empty_receipt", "timed_out", "protocol_timeout"):
+        if outcome in ("framework", "framework_timeout"):
+            event.bot.call_action.assert_not_awaited()
+            # 本测试的 chain_result 返回列表；普通聊天账单为独立文本。
+            image, bill = [call.args[0] for call in event.send.await_args_list]
+            assert isinstance(image, list) and isinstance(bill, str)
+            if forward:
+                (bundle,) = image
+                assert isinstance(bundle, Nodes)
+                chains = [node.content for node in bundle.nodes]
+            else:
+                chains = [image]
+            for chain, expected in zip(chains, expected_files, strict=True):
+                assert [seg.file for seg in chain if isinstance(seg, ImageSegment)] == [expected]
+            harness.checkin_store.spend_coins.assert_awaited_once_with(user_id="10001", cost=20 * count)
+        elif outcome in ("confirmed", "empty_receipt", "timed_out", "protocol_timeout"):
             args, params = event.bot.call_action.await_args
             assert args == ("send_group_forward_msg" if forward else "send_group_msg",)
             segments = params["messages"][0]["data"]["content"] if forward else params["message"]

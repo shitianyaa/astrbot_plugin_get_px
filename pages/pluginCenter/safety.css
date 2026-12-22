@@ -1,4 +1,4 @@
-/* 安全分组：卡片、480px 居中编辑弹窗与 R18 开关布局。
+/* 特别分组：卡片、480px 居中编辑弹窗与 R18 / 签到开关布局。
    颜色与开关轨道复用 styles.css 的语义 token，不在此覆盖页面级样式。 */
 
 #policySearch {
@@ -8,6 +8,7 @@
 .safety-group-grid {
   display: flex;
   flex-direction: column;
+  gap: 8px;
   margin-top: 12px;
 }
 
@@ -18,19 +19,26 @@
   gap: 6px 20px;
   width: 100%;
   min-width: 0;
-  padding: 16px 12px;
-  border: 0;
-  border-bottom: 1px solid var(--border);
-  border-radius: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--text);
   font: inherit;
   text-align: left;
+  cursor: pointer;
+  transition: background-color var(--transition), border-color var(--transition);
 }
 
-.safety-group-card:last-child { border-bottom: 0; }
 .safety-group-card strong { overflow-wrap: anywhere; }
 .safety-group-card small { grid-column: 1 / -1; }
+.safety-group-card .safety-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-self: start;
+}
+
 .safety-group-card .safety-rating { justify-self: start; }
 
 .safety-group-card:hover {
@@ -43,7 +51,7 @@
   font-weight: 600;
 }
 
-.safety-group-card span:not(.safety-rating) {
+.safety-group-card > span:not(.safety-badges):not(.safety-rating) {
   color: var(--text-subtle);
   font-size: var(--text-small);
 }
@@ -56,9 +64,9 @@
 }
 
 .safety-rating {
-  padding: 2px 7px;
+  padding: 2px 9px;
   border: 1px solid var(--safe-border);
-  border-radius: 4px;
+  border-radius: var(--radius-pill);
   background: var(--safe-soft);
   color: var(--safe);
   font-size: var(--text-small);
@@ -69,6 +77,12 @@
   border-color: var(--warn-border);
   background: var(--warn-soft);
   color: var(--warn);
+}
+
+.safety-rating.muted {
+  border-color: var(--border-strong);
+  background: var(--surface-subtle, transparent);
+  color: var(--text-subtle);
 }
 
 .safety-group-dialog {
@@ -197,8 +211,8 @@
 }
 
 @media (max-width: 600px) {
-  .safety-group-card { grid-template-columns: minmax(0, 1fr) auto; gap: 8px; padding: 14px 0; }
-  .safety-group-card span:not(.safety-rating) { grid-column: 1 / -1; }
+  .safety-group-card { grid-template-columns: minmax(0, 1fr) auto; gap: 8px; padding: 12px 14px; }
+  .safety-group-card > span:not(.safety-badges):not(.safety-rating) { grid-column: 1 / -1; }
 
   .safety-group-header {
     padding: 14px 16px 10px;

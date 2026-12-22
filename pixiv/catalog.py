@@ -12,6 +12,75 @@ from .query import ArtworkQuery, ArtworkTarget, QueryError
 from .selection import ImageSelection
 
 
+_GENERIC_SIMILARITY_TAGS = frozenset(
+    {
+        "女の子",
+        "オリジナル",
+        "イラスト",
+        "r-15",
+        "r-18",
+        "aiイラスト",
+        "ai生成",
+        "ai",
+        "girl",
+        "original",
+        "illustration",
+        "digital",
+        "fanart",
+        "anime",
+        "cute",
+        "wallpaper",
+        "壁紙",
+    }
+)
+
+
+def _extract_similarity_tags(item: dict) -> set[str]:
+    tags: set[str] = set()
+    for tag in item.get("tags") or []:
+        if isinstance(tag, dict):
+            for key in ("name", "translated_name"):
+                val = str(tag.get(key) or "").strip().casefold()
+                if val:
+                    tags.add(val)
+        elif isinstance(tag, str) and tag.strip():
+            tags.add(tag.strip().casefold())
+    return tags
+
+
+def _tag_similarity_score(item: dict, seed_tags: set[str]) -> float:
+    if not seed_tags:
+        return 0.0
+    overlap = _extract_similarity_tags(item) & seed_tags
+    return sum(0.25 if tag in _GENERIC_SIMILARITY_TAGS else 1.0 for tag in overlap)
+
+
+def _build_single_page_item(original: dict, target: ArtworkTarget) -> dict | None:
+    pages = original.get("meta_pages") or []
+    if target.page > (len(pages) if pages else 1):
+        return None
+    item = dict(
+        original,
+        id=target.key,
+        pid=str(target.illust_id),
+        _page=target.page,
+    )
+    if pages:
+        page_data = pages[target.page - 1]
+        urls = dict(page_data.get("image_urls") or {})
+        item.update(
+            image_urls=urls,
+            meta_pages=[pages[target.page - 1]],
+            meta_single_page={"original_image_url": urls.get("original", "")},
+        )
+        if target.page > 1:
+            item.update(
+                width=page_data.get("width"),
+                height=page_data.get("height"),
+            )
+    return item
+
+
 def artwork_record(item: dict) -> dict:
     identity = str(item.get("pid") or item.get("id") or "").partition(":")[0]
     result = {
@@ -65,6 +134,18 @@ class CandidateStream:
     raw_count: int = 0
     filtered_count: int = 0
     target_results: list[dict] = field(default_factory=list)
+    _seed_initialized: bool = False
+    _seed_tags: set[str] = field(default_factory=set)
+    _seed_other_pages: list[dict] = field(default_factory=list)
+
+    def clone(self) -> CandidateStream:
+        """复制流及所有可变容器，避免超时重试污染已发出的游标状态。"""
+        return replace(
+            self,
+            target_results=list(self.target_results),
+            _seed_tags=set(self._seed_tags),
+            _seed_other_pages=list(self._seed_other_pages),
+        )
 
     @property
     def source_key(self):
@@ -119,32 +200,11 @@ class CandidateStream:
                     status = "filtered"
                     self.filtered_count += 1
                 else:
-                    pages = original.get("meta_pages") or []
-                    if target.page > (len(pages) if pages else 1):
+                    # 作品宽高描述首张；其他页面在 _build_single_page_item 中不沿用首张宽高。
+                    item = _build_single_page_item(original, target)
+                    if item is None:
                         status = "page_unavailable"
                     else:
-                        item = dict(
-                            original,
-                            id=target.key,
-                            pid=str(target.illust_id),
-                            _page=target.page,
-                        )
-                        if pages:
-                            page_data = pages[target.page - 1]
-                            urls = dict(page_data.get("image_urls") or {})
-                            item.update(
-                                image_urls=urls,
-                                meta_pages=[pages[target.page - 1]],
-                                meta_single_page={
-                                    "original_image_url": urls.get("original", "")
-                                },
-                            )
-                            if target.page > 1:
-                                # 作品宽高描述首张；其他页面不能据此拒绝下载或报告尺寸。
-                                item.update(
-                                    width=page_data.get("width"),
-                                    height=page_data.get("height"),
-                                )
                         items.append(item)
                         status = "candidate"
             self.target_results.append(target.summary(status))
@@ -199,6 +259,34 @@ class CandidateStream:
             raise QueryError("upstream_error", "可用图片源请求失败，未获取到候选。")
         return PixivPage([])
 
+    async def _init_author_seed(self) -> None:
+        if self._seed_initialized or self.query.mode != "author" or self.query.seed_artwork is None:
+            return
+        self._seed_initialized = True
+        seed = await self.client().public_detail(self.query.seed_artwork)
+        if seed is None or not await self.filter([seed], dimensions=False):
+            raise QueryError("filtered", "种子作品不可用或未通过当前过滤。")
+        raw_uid = (seed.get("user") or {}).get("id")
+        if raw_uid is None or not str(raw_uid).isdigit():
+            raise QueryError("upstream_error", "无法从种子作品获取作者信息。")
+        seed_uid = int(raw_uid)
+        if self.query.user_id is not None and self.query.user_id != seed_uid:
+            raise QueryError("invalid_request", "指定作者与种子作品作者不一致。")
+        if self.query.user_id is None:
+            self.query = replace(self.query, user_id=seed_uid)
+        self._seed_tags = _extract_similarity_tags(seed)
+        if self.query.prefer_same_artwork_pages:
+            pages = seed.get("meta_pages") or []
+            total_pages = len(pages) if pages else int(seed.get("page_count") or 1)
+            if total_pages > 1:
+                for page_num in range(1, total_pages + 1):
+                    if page_num == self.query.seed_page:
+                        continue
+                    target = ArtworkTarget(self.query.seed_artwork, page_num)
+                    built = _build_single_page_item(seed, target)
+                    if built is not None:
+                        self._seed_other_pages.append(built)
+
     async def next_batch(self) -> list[dict]:
         if self.exhausted:
             return []
@@ -210,6 +298,16 @@ class CandidateStream:
             seed = await self.client().public_detail(self.query.illust_id)
             if seed is None or not await self.filter([seed], dimensions=False):
                 raise QueryError("filtered", "关联作品的种子不可用或未通过当前过滤。")
+        if self.query.mode == "author" and self.query.seed_artwork is not None:
+            await self._init_author_seed()
+            if self._seed_other_pages:
+                batch = list(self._seed_other_pages)
+                self._seed_other_pages.clear()
+                self.raw_count += len(batch)
+                filtered = await self.filter(batch)
+                self.filtered_count += len(batch) - len(filtered)
+                if filtered:
+                    return filtered
         if self.query.mode == "artwork":
             page = await self._targets()
         elif self.query.mode == "auto":
@@ -225,13 +323,27 @@ class CandidateStream:
         self.started = True
         self.continuation = page.next_params
         self.exhausted = page.next_params is None
-        self.raw_count += len(page.items)
-        filtered = await self.filter(page.items)
-        rejected = {str(item.get("id")) for item in page.items} - {
+        items = list(page.items)
+        if self.query.mode == "author" and self.query.seed_artwork is not None:
+            seed_str = str(self.query.seed_artwork)
+            items = [
+                item
+                for item in items
+                if str(item.get("pid") or item.get("id") or "").partition(":")[0] != seed_str
+            ]
+        self.raw_count += len(items)
+        filtered = await self.filter(items)
+        if self.query.mode == "author" and self._seed_tags and len(filtered) > 1:
+            filtered = sorted(
+                filtered,
+                key=lambda item: _tag_similarity_score(item, self._seed_tags),
+                reverse=True,
+            )
+        rejected = {str(item.get("id")) for item in items} - {
             str(item.get("id")) for item in filtered
         }
         for target in self.target_results:
             if ArtworkTarget(int(target["id"]), target["page"]).key in rejected:
                 target["status"] = "filtered"
-        self.filtered_count += len(page.items) - len(filtered)
+        self.filtered_count += len(items) - len(filtered)
         return filtered

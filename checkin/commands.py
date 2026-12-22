@@ -42,6 +42,7 @@ from .rules import (
     recorded_streak_event,
 )
 from .store import CheckinStore
+from .application import checkin_enabled_for_event
 from .birthday import parse_month_day
 from .card import CardBackground
 from .quality import get_checkin_render_tier
@@ -398,6 +399,9 @@ class CheckinCommandMixin:
     async def _handle_checkin_ranking(
         self, event: AstrMessageEvent, mode: str = ""
     ) -> str:
+        enabled, reason = await checkin_enabled_for_event(self, event)
+        if not enabled:
+            return reason
         if self.checkin_store is None:
             return "签到数据尚未初始化，请稍后再试"
         group_id, group_name, _platform = self._event_group_context(event)
@@ -451,8 +455,9 @@ class CheckinCommandMixin:
         return "\n".join(lines)
 
     async def _handle_checkin_status(self, event: AstrMessageEvent):
-        if not self._cfg_bool("checkin_enabled", True):
-            yield event.plain_result("签到功能已关闭")
+        enabled, reason = await checkin_enabled_for_event(self, event)
+        if not enabled:
+            yield event.plain_result(reason)
             return
         if self.checkin_store is None:
             yield event.plain_result("签到数据尚未初始化，请稍后再试")
@@ -514,6 +519,9 @@ class CheckinCommandMixin:
     async def _handle_checkin_birthday(
         self, event: AstrMessageEvent, action: str, value: str
     ) -> str:
+        enabled, reason = await checkin_enabled_for_event(self, event)
+        if not enabled:
+            return reason
         if self.checkin_store is None:
             return "签到数据尚未初始化，请稍后再试"
         user_id = str(event.get_sender_id() or "")
@@ -559,6 +567,9 @@ class CheckinCommandMixin:
             return str(exc)
 
     async def _handle_checkin_achievements(self, event: AstrMessageEvent) -> str:
+        enabled, reason = await checkin_enabled_for_event(self, event)
+        if not enabled:
+            return reason
         if self.checkin_store is None:
             return "签到数据尚未初始化，请稍后再试"
         user_id = str(event.get_sender_id() or "")
@@ -584,6 +595,9 @@ class CheckinCommandMixin:
         return "\n".join(lines)
 
     async def _handle_checkin_titles(self, event: AstrMessageEvent) -> str:
+        enabled, reason = await checkin_enabled_for_event(self, event)
+        if not enabled:
+            return reason
         if self.checkin_store is None:
             return "签到数据尚未初始化，请稍后再试"
         user_id = str(event.get_sender_id() or "")
@@ -604,6 +618,9 @@ class CheckinCommandMixin:
     async def _handle_select_checkin_title(
         self, event: AstrMessageEvent, title: str
     ) -> str:
+        enabled, reason = await checkin_enabled_for_event(self, event)
+        if not enabled:
+            return reason
         if self.checkin_store is None:
             return "签到数据尚未初始化，请稍后再试"
         if not title:
@@ -667,8 +684,9 @@ class CheckinCommandMixin:
     async def _handle_checkin_calendar(
         self, event: AstrMessageEvent, month: str = ""
     ):
-        if not self._cfg_bool("checkin_enabled", True):
-            yield event.plain_result("签到功能已关闭")
+        enabled, reason = await checkin_enabled_for_event(self, event)
+        if not enabled:
+            yield event.plain_result(reason)
             return
         if self.checkin_store is None:
             yield event.plain_result("签到数据尚未初始化，请稍后再试")

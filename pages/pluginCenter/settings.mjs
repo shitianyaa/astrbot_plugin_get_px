@@ -32,6 +32,31 @@ export function normalizeChoiceOptions(options, current, allowEmpty = false) {
   return result;
 }
 
+/** 判断字段或分组的 condition 在当前配置值映射下是否满足。 */
+export function matchesCondition(condition, values) {
+  if (!condition || typeof condition !== "object") return true;
+  const entries = Object.entries(condition);
+  if (!entries.length) return true;
+  return entries.every(([key, expected]) => {
+    const actual = typeof values === "function" ? values(key) : values?.[key];
+    return actual === expected;
+  });
+}
+
+/** 仅保留满足 condition 的可见字段。 */
+export function visibleSettingsFields(fields, values) {
+  return (Array.isArray(fields) ? fields : []).filter((field) =>
+    matchesCondition(field?.condition, values),
+  );
+}
+
+/** 仅保留满足 condition 的可见分组，并同步过滤组内隐藏字段。 */
+export function visibleSettingsGroups(groups, values) {
+  return (Array.isArray(groups) ? groups : [])
+    .filter((group) => matchesCondition(group?.condition, values))
+    .map((group) => ({ ...group, fields: visibleSettingsFields(group.fields, values) }));
+}
+
 /** 按标签、键名与说明匹配字段；空查询返回全部。 */
 export function filterSettingsFields(fields, query) {
   const needle = String(query ?? "").trim().toLocaleLowerCase();
@@ -121,6 +146,18 @@ export function collectListSelection(optionValues, legacyValues, checkedValues) 
   return [...declared, ...legacy];
 }
 
+/** 只针对当前满足 condition 的可见分组与字段收集提交补丁。 */
+export function collectVisibleSettingsPatch(groups, draft) {
+  const byKey = new Map();
+  for (const group of Array.isArray(groups) ? groups : []) {
+    for (const field of Array.isArray(group?.fields) ? group.fields : []) {
+      byKey.set(field.key, field.value);
+    }
+  }
+  const valueOfKey = (key) => (hasOwn(draft, key) ? draft[key] : byKey.get(key));
+  return collectSettingsPatch(visibleSettingsGroups(groups, valueOfKey), draft);
+}
+
 /** 只提交真正改动过的字段；与已保存值相同的草稿不产生补丁。 */
 export function collectSettingsPatch(groups, draft) {
   const patch = {};
@@ -159,7 +196,7 @@ function statusLabel({ count, invalidCount, saving, loaded, saved, error }) {
   return loaded ? "配置已同步" : "正在读取设置…";
 }
 
-export function createSettingsPage({ bridge, notify, navigate, confirm }) {
+export function createSettingsPage({ bridge, notify, navigate, confirm, onSaved }) {
   const form = byId("configSettingsForm");
   const fieldsNode = byId("settingsGroups");
   const navNode = byId("settingsNav");
@@ -206,16 +243,47 @@ export function createSettingsPage({ bridge, notify, navigate, confirm }) {
     return hasOwn(draft, field.key) ? draft[field.key] : field.value;
   }
 
+  function currentValueByKey(key) {
+    if (hasOwn(draft, key)) return draft[key];
+    const field = fieldOf(key);
+    return field ? field.value : undefined;
+  }
+
+  function currentVisibleGroups() {
+    return visibleSettingsGroups(groups, currentValueByKey);
+  }
+
+  function isFieldVisible(key) {
+    return currentVisibleGroups().some((group) =>
+      group.fields.some((field) => field.key === key),
+    );
+  }
+
+  function visibleInvalidKeys() {
+    return [...invalid.keys()].filter((key) => isFieldVisible(key));
+  }
+
+  function isConditionDriver(key) {
+    return groups.some(
+      (group) =>
+        (group.condition && hasOwn(group.condition, key))
+        || group.fields.some((field) => field.condition && hasOwn(field.condition, key)),
+    );
+  }
+
   function changedCount() {
-    return patchCount(collectSettingsPatch(groups, draft));
+    return patchCount(collectVisibleSettingsPatch(groups, draft));
   }
 
   function updateChrome() {
-    const patch = collectSettingsPatch(groups, draft);
+    const visibleGroups = currentVisibleGroups();
+    const visibleByKey = new Map(visibleGroups.map((group) => [group.key, group]));
+    const activeInvalid = visibleInvalidKeys();
+    const patch = collectSettingsPatch(visibleGroups, draft);
     const count = patchCount(patch);
     status.textContent = statusLabel({
       count,
-      invalidCount: invalid.size,
+      invalidCount: activeInvalid.length,
       saving,
       loaded,
       saved,
@@ -225,24 +293,25 @@ export function createSettingsPage({ bridge, notify, navigate, confirm }) {
     saveButton.textContent = saving ? "正在保存…" : "保存设置";
     status.dataset.state = saving
       ? "busy"
-      : errorNotice || invalid.size || count
+      : errorNotice || activeInvalid.length || count
         ? "dirty"
         : saved ? "saved" : "clean";
-    saveButton.disabled = saving || loading || !count || invalid.size > 0;
+    saveButton.disabled = saving || loading || !count || activeInvalid.length > 0;
     reloadButton.disabled = saving || loading;
     if (searchInput) searchInput.disabled = saving || loading;
-    fixInvalidButton.hidden = invalid.size === 0;
+    fixInvalidButton.hidden = activeInvalid.length === 0;
     fixInvalidButton.disabled = busy;
-    fixInvalidButton.textContent = `定位待修正项（${invalid.size}）`;
+    fixInvalidButton.textContent = `定位待修正项（${activeInvalid.length}）`;
     const mobileOptions = [];
     for (const button of navNode.querySelectorAll("[data-group]")) {
-      const group = groupOf(button.dataset.group);
+      const group = visibleByKey.get(button.dataset.group);
+      button.hidden = !group;
       if (!group) continue;
       const groupDirty = patchCount(
         patch[group.key] ? { [group.key]: patch[group.key] } : {},
       );
       // 无效草稿可能停在别的分组：导航徽标要能把它标出来。
-      const groupInvalid = [...invalid.keys()]
+      const groupInvalid = activeInvalid
         .filter((key) => group.fields.some((field) => field.key === key)).length;
       mobileOptions.push({
         value: group.key,
@@ -264,7 +333,7 @@ export function createSettingsPage({ bridge, notify, navigate, confirm }) {
       );
     }
     mobileSelect?.setOptions(mobileOptions);
-    const active = groupOf(activeKey);
+    const active = visibleByKey.get(activeKey) || null;
     if (groupTitle) groupTitle.textContent = active?.label || "插件配置";
     if (groupCount) {
       const hits = active ? filterSettingsFields(active.fields, query).length : 0;
@@ -304,6 +373,23 @@ export function createSettingsPage({ bridge, notify, navigate, confirm }) {
     errorNotice = "";
     draft[key] = value;
     if (sameSettingValue(value, field.value)) delete draft[key];
+    if (isConditionDriver(key)) {
+      const hadFocusInside = fieldsNode.contains(document.activeElement);
+      const visibleGroups = currentVisibleGroups();
+      if (!visibleGroups.some((group) => group.key === activeKey) && visibleGroups.length) {
+        activeKey = visibleGroups[0].key;
+        if (mobileSelect) mobileSelect.value = activeKey;
+      }
+      renderFields();
+      if (hadFocusInside) {
+        const target = fieldsNode.querySelector(
+          `[data-field-key="${CSS.escape(key)}"] input:not([type=hidden]), `
+          + `[data-field-key="${CSS.escape(key)}"] .dd-trigger, `
+          + `[data-field-key="${CSS.escape(key)}"] button`,
+        );
+        target?.focus();
+      }
+    }
     updateChrome();
   }
 
@@ -347,7 +433,7 @@ export function createSettingsPage({ bridge, notify, navigate, confirm }) {
     const button = element(
       "button",
       "btn",
-      field.view === "safety" ? "打开内容安全" : "打开安全分组",
+      field.view === "safety" ? "打开内容安全" : "打开特别分组",
     );
     button.type = "button";
     button.dataset.navigate = field.view || "policies";
@@ -532,7 +618,7 @@ export function createSettingsPage({ bridge, notify, navigate, confirm }) {
   }
 
   function renderFields() {
-    const group = groupOf(activeKey);
+    const group = currentVisibleGroups().find((item) => item.key === activeKey) || null;
     customControls = [];
     fieldsNode.replaceChildren();
     if (!group) {
@@ -659,13 +745,16 @@ export function createSettingsPage({ bridge, notify, navigate, confirm }) {
       groups = nextGroups;
       draft = {};
       invalid = new Map();
-      if (!groupOf(activeKey)) activeKey = groups[0].key;
+      const visibleGroups = currentVisibleGroups();
+      if (!visibleGroups.some((group) => group.key === activeKey) && visibleGroups.length) {
+        activeKey = visibleGroups[0].key;
+      }
       loaded = true;
       saved = false;
       errorNotice = "";
       ensureMobileSelect();
       if (mobileSelect) {
-        mobileSelect.setOptions(groups.map((group) => ({ value: group.key, label: group.label })));
+        mobileSelect.setOptions(visibleGroups.map((group) => ({ value: group.key, label: group.label })));
         mobileSelect.value = activeKey;
       }
       renderNav();
@@ -682,10 +771,9 @@ export function createSettingsPage({ bridge, notify, navigate, confirm }) {
   }
 
   function focusFirstInvalid() {
-    const key = invalid.keys().next().value;
+    const key = visibleInvalidKeys()[0];
     if (!key) return;
-    const field = fieldOf(key);
-    const group = field ? groups.find((item) => item.fields.includes(field)) : null;
+    const group = currentVisibleGroups().find((item) => item.fields.some((f) => f.key === key)) || null;
     if (group) {
       query = "";
       if (searchInput) searchInput.value = "";
@@ -703,12 +791,13 @@ export function createSettingsPage({ bridge, notify, navigate, confirm }) {
   async function save(event) {
     event?.preventDefault?.();
     if (busy) return;
-    if (invalid.size) {
-      status.textContent = `有 ${invalid.size} 项数值需要修正`;
+    const activeInvalid = visibleInvalidKeys();
+    if (activeInvalid.length) {
+      status.textContent = `有 ${activeInvalid.length} 项数值需要修正`;
       focusFirstInvalid();
       return;
     }
-    const patch = collectSettingsPatch(groups, draft);
+    const patch = collectSettingsPatch(currentVisibleGroups(), draft);
     const count = patchCount(patch);
     if (!count) {
       status.textContent = "没有需要保存的修改";
@@ -735,6 +824,7 @@ export function createSettingsPage({ bridge, notify, navigate, confirm }) {
       invalid = new Map();
       saved = true;
       renderFields();
+      onSaved?.(result.values);
       notify("插件设置已保存");
     } catch (error) {
       errorNotice = `${error?.message || "设置保存失败"}；修改仍保留在页面中，可重试。`;
@@ -748,11 +838,12 @@ export function createSettingsPage({ bridge, notify, navigate, confirm }) {
 
   async function discard() {
     if (busy) return;
+    const activeInvalidCount = visibleInvalidKeys().length;
     // 无效数字也是未保存的编辑，不能因为不进补丁就静默丢弃。
-    if (!changedCount() && !invalid.size) return;
+    if (!changedCount() && !activeInvalidCount) return;
     const confirmed = await confirm({
       title: "放弃未保存的修改",
-      message: invalid.size
+      message: activeInvalidCount
         ? "当前有未保存的修改和需要修正的数值，放弃后恢复为已保存的值。"
         : "当前配置有未保存的修改，放弃后恢复为已保存的值。",
       confirmLabel: "放弃修改",
@@ -760,6 +851,11 @@ export function createSettingsPage({ bridge, notify, navigate, confirm }) {
     if (!confirmed) return;
     draft = {};
     invalid = new Map();
+    const visibleGroups = currentVisibleGroups();
+    if (!visibleGroups.some((group) => group.key === activeKey) && visibleGroups.length) {
+      activeKey = visibleGroups[0].key;
+      if (mobileSelect) mobileSelect.value = activeKey;
+    }
     saved = false;
     errorNotice = "";
     renderFields();
@@ -768,7 +864,7 @@ export function createSettingsPage({ bridge, notify, navigate, confirm }) {
 
   async function reload() {
     if (busy) return;
-    if (changedCount() || invalid.size) {
+    if (changedCount() || visibleInvalidKeys().length) {
       const confirmed = await confirm({
         title: "重新载入设置",
         message: "重新载入会丢弃尚未保存的修改，继续吗？",
@@ -784,7 +880,7 @@ export function createSettingsPage({ bridge, notify, navigate, confirm }) {
     query = searchInput?.value || "";
     pinned = false;
     errorNotice = "";
-    if (query.trim()) activeKey = pickSearchGroup(groups, query, activeKey, false);
+    if (query.trim()) activeKey = pickSearchGroup(currentVisibleGroups(), query, activeKey, false);
     if (mobileSelect && mobileSelect.value !== activeKey) mobileSelect.value = activeKey;
     renderNav();
     renderFields();

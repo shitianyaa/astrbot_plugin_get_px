@@ -23,6 +23,14 @@ SCHEMA_PATH = Path(__file__).resolve().parents[1] / "_conf_schema.json"
 LOG_PREFIX = "[GetPx]"
 PROVIDER_SPECIAL = "select_provider"
 CHECKIN_SECTIONS = ("affection", "streak", "card", "greeting")
+GROUP_CONDITIONS = {
+    "checkin_shop": {"checkin_enabled": True},
+    "checkin_omnidraw": {"checkin_enabled": True},
+}
+# 跨分组字段条件仅注入管理中心快照；_conf_schema.json 保持宿主支持的同级 condition。
+FIELD_CONDITIONS = {
+    "p_coin_cost": {"checkin_enabled": True},
+}
 # 全局安全规则与会话安全分组由 SessionSafetyService 独占读写；
 # 通用设置页只展示跳转入口，禁止通过通用接口写入，避免覆盖安全列表引用。
 SAFETY_KEYS = frozenset(
@@ -56,18 +64,27 @@ def _visible_groups(schema: dict[str, Any]) -> dict[str, dict[str, Any]]:
         and not group.get("invisible")
         and isinstance(group.get("items"), dict)
     }
-    # 管理中心保留六组扁平 API；宿主表单使用嵌套 Schema。忽略同名迁移占位。
+    # 管理中心保留六组扁平 API；宿主表单使用嵌套 Schema。忽略同名迁移占位，
+    # 同时将父级子组的 condition 合并继承到展开后的子字段。
     basic = groups["checkin_basic"]
     fields = {}
     for key, spec in basic["items"].items():
         if spec.get("invisible"):
             continue
         if key in CHECKIN_SECTIONS:
-            fields.update(
-                (child, field)
-                for child, field in spec["items"].items()
-                if not field.get("invisible")
-            )
+            parent_cond = spec.get("condition")
+            for child, field in spec["items"].items():
+                if field.get("invisible"):
+                    continue
+                merged_cond = {}
+                if isinstance(parent_cond, dict):
+                    merged_cond.update(parent_cond)
+                if isinstance(field.get("condition"), dict):
+                    merged_cond.update(field["condition"])
+                if merged_cond:
+                    fields[child] = {**field, "condition": merged_cond}
+                else:
+                    fields[child] = field
         else:
             fields[key] = spec
     groups["checkin_basic"] = {**basic, "items": fields}
@@ -178,6 +195,13 @@ def settings_snapshot(plugin: Any) -> dict[str, Any]:
                 "options": deepcopy(spec.get("options", [])),
                 "slider": deepcopy(spec.get("slider")),
             }
+            if isinstance(spec.get("condition"), dict) and spec["condition"]:
+                descriptor["condition"] = deepcopy(spec["condition"])
+            if key in FIELD_CONDITIONS:
+                descriptor["condition"] = {
+                    **descriptor.get("condition", {}),
+                    **deepcopy(FIELD_CONDITIONS[key]),
+                }
             if key in SAFETY_KEYS or spec.get("type") == "template_list":
                 descriptor["delegated"] = True
                 descriptor["view"] = DELEGATED_VIEWS.get(key, "policies")
@@ -217,14 +241,15 @@ def settings_snapshot(plugin: Any) -> dict[str, Any]:
                 else:
                     descriptor["value"] = value
             fields.append(descriptor)
-        groups.append(
-            {
-                "key": group_key,
-                "label": group.get("description", group_key),
-                "hint": group.get("hint", ""),
-                "fields": fields,
-            }
-        )
+        group_entry = {
+            "key": group_key,
+            "label": group.get("description", group_key),
+            "hint": group.get("hint", ""),
+            "fields": fields,
+        }
+        if group_key in GROUP_CONDITIONS:
+            group_entry["condition"] = deepcopy(GROUP_CONDITIONS[group_key])
+        groups.append(group_entry)
     return {"success": True, "groups": groups}
 
 
