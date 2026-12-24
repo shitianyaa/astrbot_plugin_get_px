@@ -64,8 +64,6 @@ def parse_command(mode: str, text: str) -> tuple[ArtworkQuery, int]:
 class PixivCommandMixin:
     """AstrBot 指令适配；不依赖 tools/ 的模型会话与重试策略。"""
 
-    _split_tag_and_count = staticmethod(split_tag_and_count)
-
     async def _handle_pixiv_command(self, event, mode: str, raw_query):
         event.stop_event()
         text = "" if raw_query is GreedyStr else str(raw_query or "")

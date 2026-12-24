@@ -3,13 +3,12 @@ from __future__ import annotations
 import asyncio
 from contextlib import closing
 from dataclasses import replace
-from datetime import date, timedelta
+from datetime import date
 import math
 import re
 import sqlite3
 
 from .models import (
-    BOOST_MULTIPLIER,
     BOOST_PRODUCTS,
     BackgroundRefreshResult,
     BoostPurchaseResult,
@@ -19,16 +18,13 @@ from .models import (
     CoinSpendResult,
 )
 from .rules import (
-    LEGACY_REWARD_SETTINGS,
     CheckinRewardSettings,
     boost_remaining_days,
     boost_status_text,
-    calculate_checkin_reward,
+    boost_period,
+    build_daily_record,
     daily_base_reward as _daily_base_reward,
-    daily_note as _daily_note,
     is_boost_active,
-    parse_date as _parse_date,
-    validate_reward_settings,
 )
 from .snapshot import validate_greeting_source as _validate_greeting_source
 from .quality import validate_checkin_render_tier
@@ -72,6 +68,20 @@ def _month_bounds(month: str, *, current_month: str) -> tuple[str, str]:
         raise ValueError("month must not be in the future")
     end = date(start.year + (start.month == 12), start.month % 12 + 1, 1)
     return start.isoformat(), end.isoformat()
+
+
+def _ensure_user(conn: sqlite3.Connection, user_id: str, now: str) -> None:
+    """在调用方事务内同时保证用户档案和默认主题所有权。"""
+    conn.execute(
+        "INSERT OR IGNORE INTO checkin_users (user_id, created_at, updated_at) "
+        "VALUES (?, ?, ?)",
+        (user_id, now, now),
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO checkin_user_themes "
+        "(user_id, theme_id, price_paid, acquired_at) VALUES (?, 'default', 0, ?)",
+        (user_id, now),
+    )
 
 
 class RecordStoreMixin:
@@ -231,15 +241,6 @@ class RecordStoreMixin:
 
     async def purchase_boost(self, *, user_id: str, days: int) -> BoostPurchaseResult:
         user_id = str(user_id or "")
-        if days not in BOOST_PRODUCTS:
-            profile = await self.get_profile(user_id)
-            return BoostPurchaseResult(
-                success=False,
-                profile=profile,
-                days=days,
-                cost=0,
-                message="可购买的加持天数只有 1、3、7 天。",
-            )
         date_key = self.today_key()
         now = self.now_iso()
         async with self._lock:
@@ -332,34 +333,14 @@ class RecordStoreMixin:
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                # 新用户在同一连接上创建 0 币档案，避免另开连接触发写锁死锁。
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO checkin_users (
-                        user_id, coins, affection, total_days, streak_days,
-                        last_checkin_date, boost_start_date, boost_until_date,
-                        repeat_penalty_date, repeat_penalty_total,
-                        created_at, updated_at
-                    )
-                    VALUES (?, 0, 0, 0, 0, '', '', '', '', 0, ?, ?)
-                    """,
-                    (user_id, now, now),
-                )
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO checkin_user_themes
-                        (user_id, theme_id, price_paid, acquired_at)
-                    VALUES (?, 'default', 0, ?)
-                    """,
-                    (user_id, now),
-                )
+                _ensure_user(conn, user_id, now)
                 profile_row = conn.execute(
                     "SELECT * FROM checkin_users WHERE user_id = ?",
                     (user_id,),
                 ).fetchone()
                 profile = self._row_to_profile(profile_row)
                 if profile.coins < cost:
-                    conn.commit()  # 空事务提交以释放写锁
+                    conn.commit()
                     return CoinSpendResult(
                         success=False,
                         profile=profile,
@@ -398,18 +379,7 @@ class RecordStoreMixin:
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO checkin_users (
-                        user_id, coins, affection, total_days, streak_days,
-                        last_checkin_date, boost_start_date, boost_until_date,
-                        repeat_penalty_date, repeat_penalty_total,
-                        created_at, updated_at
-                    )
-                    VALUES (?, 0, 0, 0, 0, '', '', '', '', 0, ?, ?)
-                    """,
-                    (user_id, now, now),
-                )
+                _ensure_user(conn, user_id, now)
                 conn.execute(
                     "UPDATE checkin_users SET coins = coins + ?, updated_at = ? "
                     "WHERE user_id = ?",
@@ -429,61 +399,6 @@ class RecordStoreMixin:
             cost=amount,
             message="金币已退回",
         )
-
-    async def get_omnidraw_quota_purchased(
-        self, *, user_id: str, date_key: str
-    ) -> int:
-        async with self._lock:
-            return await asyncio.to_thread(
-                self._get_omnidraw_quota_purchased_sync,
-                str(user_id or ""),
-                str(date_key or ""),
-            )
-
-    def _get_omnidraw_quota_purchased_sync(
-        self, user_id: str, date_key: str
-    ) -> int:
-        if not user_id or not date_key:
-            return 0
-        with closing(self._connect()) as conn:
-            row = conn.execute(
-                "SELECT purchased FROM omnidraw_quota_purchases "
-                "WHERE date_key = ? AND user_id = ?",
-                (date_key, user_id),
-            ).fetchone()
-        return int(row["purchased"]) if row else 0
-
-    async def add_omnidraw_quota_purchase(
-        self, *, user_id: str, date_key: str, amount: int
-    ) -> int:
-        async with self._lock:
-            return await asyncio.to_thread(
-                self._add_omnidraw_quota_purchase_sync,
-                str(user_id or ""),
-                str(date_key or ""),
-                max(0, int(amount)),
-                self.now_iso(),
-            )
-
-    def _add_omnidraw_quota_purchase_sync(
-        self, user_id: str, date_key: str, amount: int, now: str
-    ) -> int:
-        with closing(self._connect()) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                row = conn.execute(
-                    "INSERT INTO omnidraw_quota_purchases (date_key, user_id, purchased) "
-                    "VALUES (?, ?, ?) "
-                    "ON CONFLICT(date_key, user_id) DO UPDATE SET "
-                    "purchased = purchased + excluded.purchased "
-                    "RETURNING purchased",
-                    (date_key, user_id, amount),
-                ).fetchone()
-                conn.commit()
-            except Exception:
-                conn.rollback()
-                raise
-        return int(row["purchased"])
 
     async def update_record_content(
         self,
@@ -547,25 +462,7 @@ class RecordStoreMixin:
             if row is not None:
                 return self._row_to_profile(row)
             now = self.now_iso()
-            conn.execute(
-                """
-                INSERT INTO checkin_users (
-                    user_id, coins, affection, total_days, streak_days,
-                    last_checkin_date, boost_start_date, boost_until_date,
-                    repeat_penalty_date, repeat_penalty_total, created_at, updated_at
-                )
-                VALUES (?, 0, 0, 0, 0, '', '', '', '', 0, ?, ?)
-                """,
-                (user_id, now, now),
-            )
-            conn.execute(
-                """
-                INSERT INTO checkin_user_themes
-                    (user_id, theme_id, price_paid, acquired_at)
-                VALUES (?, 'default', 0, ?)
-                """,
-                (user_id, now),
-            )
+            _ensure_user(conn, user_id, now)
             conn.commit()
             row = conn.execute(
                 "SELECT * FROM checkin_users WHERE user_id = ?", (user_id,)
@@ -642,7 +539,6 @@ class RecordStoreMixin:
 
                 before_profile = self._row_to_profile(before_row)
                 today_key = self.today_key()
-                today = date.fromisoformat(today_key)
 
                 boost_start = str(before_row["boost_start_date"] or "")
                 boost_until = str(before_row["boost_until_date"] or "")
@@ -652,18 +548,7 @@ class RecordStoreMixin:
                     boost_until = ""
                 elif boost_action in ("add_1", "add_3", "add_7"):
                     days = int(boost_action.split("_")[1])
-                    # 与用户购买路径保持一致：当天已签到则从明天起算，
-                    # 避免把加持浪费在没有待签到的一天上
-                    signed_today = before_profile.last_checkin_date == today_key
-                    requested_start = today + timedelta(days=1 if signed_today else 0)
-                    current_until = _parse_date(before_profile.boost_until_date)
-                    current_start = _parse_date(before_profile.boost_start_date)
-                    if current_until is not None and current_until >= requested_start:
-                        start_date = current_start or requested_start
-                        until_date = current_until + timedelta(days=days)
-                    else:
-                        start_date = requested_start
-                        until_date = requested_start + timedelta(days=days - 1)
+                    start_date, until_date = boost_period(before_profile, today_key, days)
                     boost_start = start_date.isoformat()
                     boost_until = until_date.isoformat()
                 elif boost_action != "keep":
@@ -707,26 +592,7 @@ class RecordStoreMixin:
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO checkin_users (
-                        user_id, coins, affection, total_days, streak_days,
-                        last_checkin_date, boost_start_date, boost_until_date,
-                        repeat_penalty_date, repeat_penalty_total,
-                        created_at, updated_at
-                    )
-                    VALUES (?, 0, 0, 0, 0, '', '', '', '', 0, ?, ?)
-                    """,
-                    (user_id, now, now),
-                )
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO checkin_user_themes
-                        (user_id, theme_id, price_paid, acquired_at)
-                    VALUES (?, 'default', 0, ?)
-                    """,
-                    (user_id, now),
-                )
+                _ensure_user(conn, user_id, now)
                 profile_row = conn.execute(
                     "SELECT * FROM checkin_users WHERE user_id = ?", (user_id,)
                 ).fetchone()
@@ -774,44 +640,10 @@ class RecordStoreMixin:
                         duplicate=True,
                     )
 
-                policy = (
-                    LEGACY_REWARD_SETTINGS
-                    if reward_settings is None
-                    else validate_reward_settings(reward_settings)
-                )
-
-                previous_date = _parse_date(profile.last_checkin_date)
-                today = date.fromisoformat(date_key)
-                if previous_date == today - timedelta(days=1):
-                    streak_days = profile.streak_days + 1
-                else:
-                    streak_days = 1
-
-                total_days = profile.total_days + 1
-                base_coins, base_affection = _daily_base_reward(user_id, date_key)
-                boost_active = is_boost_active(profile, date_key)
-                reward = calculate_checkin_reward(
-                    user_id=user_id,
-                    date_key=date_key,
-                    base_coins=base_coins,
-                    base_affection=base_affection,
-                    streak_days=streak_days,
-                    affection=profile.affection,
-                    boost_active=boost_active,
-                    reward_settings=policy,
-                )
-                base_coins = reward.base_coins
-                bonus_coins = reward.bonus_coins
-                bonus_affection = reward.bonus_affection
-                coins_reward = reward.coins_reward
-                affection_reward = reward.affection_reward
-                new_coins = profile.coins + coins_reward
-                new_affection = round(profile.affection + affection_reward, 2)
-                note = _daily_note(
-                    user_id,
-                    date_key,
-                    streak_days,
-                    milestone=reward.streak_milestone,
+                record = build_daily_record(
+                    profile=profile, date_key=date_key, now=now, username=username,
+                    bot_name=bot_name, reward_settings=reward_settings,
+                    base_reward=_daily_base_reward(user_id, date_key),
                 )
 
                 conn.execute(
@@ -822,10 +654,10 @@ class RecordStoreMixin:
                     WHERE user_id = ?
                     """,
                     (
-                        new_coins,
-                        new_affection,
-                        total_days,
-                        streak_days,
+                        record.total_coins_after,
+                        record.total_affection_after,
+                        record.total_days_after,
+                        record.streak_days_after,
                         date_key,
                         now,
                         user_id,
@@ -849,19 +681,19 @@ class RecordStoreMixin:
                         user_id,
                         username,
                         bot_name,
-                        base_coins,
-                        bonus_coins,
-                        coins_reward,
-                        base_affection,
-                        bonus_affection,
-                        affection_reward,
-                        1 if boost_active else 0,
-                        BOOST_MULTIPLIER if boost_active else 1.0,
-                        new_coins,
-                        new_affection,
-                        total_days,
-                        streak_days,
-                        note,
+                        record.base_coins,
+                        record.bonus_coins,
+                        record.coins_reward,
+                        record.base_affection,
+                        record.bonus_affection,
+                        record.affection_reward,
+                        int(record.boost_active),
+                        record.boost_multiplier,
+                        record.total_coins_after,
+                        record.total_affection_after,
+                        record.total_days_after,
+                        record.streak_days_after,
+                        record.note,
                         theme_id,
                         template_version,
                         now,
@@ -892,30 +724,28 @@ class RecordStoreMixin:
     def _purchase_boost_sync(
         self, date_key: str, now: str, user_id: str, days: int
     ) -> BoostPurchaseResult:
-        cost = BOOST_PRODUCTS[days]
-        profile = self._get_or_create_profile_sync(user_id)
-        if profile.coins < cost:
-            return BoostPurchaseResult(
-                success=False,
-                profile=profile,
-                days=days,
-                cost=cost,
-                message=f"金币不足，需要 {cost}，当前只有 {profile.coins}。",
-            )
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            _ensure_user(conn, user_id, now)
+            row = conn.execute(
+                "SELECT * FROM checkin_users WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            profile = self._row_to_profile(row)
+            if days not in BOOST_PRODUCTS:
+                return BoostPurchaseResult(
+                    False, profile, days, 0, "可购买的加持天数只有 1、3、7 天。"
+                )
+            cost = BOOST_PRODUCTS[days]
+            if profile.coins < cost:
+                return BoostPurchaseResult(
+                    success=False,
+                    profile=profile,
+                    days=days,
+                    cost=cost,
+                    message=f"金币不足，需要 {cost}，当前只有 {profile.coins}。",
+                )
 
-        today = date.fromisoformat(date_key)
-        signed_today = profile.last_checkin_date == date_key
-        requested_start = today + timedelta(days=1 if signed_today else 0)
-        current_until = _parse_date(profile.boost_until_date)
-        current_start = _parse_date(profile.boost_start_date)
-        if current_until is not None and current_until >= requested_start:
-            start_date = current_start or requested_start
-            until_date = current_until + timedelta(days=days)
-        else:
-            start_date = requested_start
-            until_date = requested_start + timedelta(days=days - 1)
-
-        with closing(self._connect()) as conn:
+            start_date, until_date = boost_period(profile, date_key, days)
             remaining = profile.coins - cost
             conn.execute(
                 """
@@ -940,15 +770,16 @@ class RecordStoreMixin:
                 """,
                 (remaining, now, date_key, user_id),
             )
-            conn.commit()
-
-        updated = self._get_or_create_profile_sync(user_id)
-        start_label = "今天" if start_date == today else start_date.isoformat()
-        message = (
-            f"购买成功，消耗 {cost} 金币。好感度双倍加持从 {start_label} "
-            f"生效，到 {until_date.isoformat()} 结束。"
-        )
-        return BoostPurchaseResult(True, updated, days, cost, message)
+            updated = replace(
+                profile, coins=remaining, boost_start_date=start_date.isoformat(),
+                boost_until_date=until_date.isoformat(), updated_at=now,
+            )
+            start_label = "今天" if start_date.isoformat() == date_key else start_date.isoformat()
+            message = (
+                f"购买成功，消耗 {cost} 金币。好感度双倍加持从 {start_label} "
+                f"生效，到 {until_date.isoformat()} 结束。"
+            )
+            return BoostPurchaseResult(True, updated, days, cost, message)
 
     def _purchase_background_refresh_sync(
         self,

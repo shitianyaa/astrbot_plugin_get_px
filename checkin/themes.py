@@ -21,10 +21,6 @@ class CheckinTheme:
     placeholder_title: str = ""
 
     @property
-    def free(self) -> bool:
-        return self.price <= 0
-
-    @property
     def template_version(self) -> str:
         return f"{self.theme_id}:{self.version}"
 

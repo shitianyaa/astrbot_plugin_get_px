@@ -10,6 +10,7 @@ import time
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
 from astrbot.core.star.star_tools import StarTools
+from PIL import Image as PILImage
 
 from ..pixiv.client import SourceRequest
 from .models import CheckinRecord
@@ -38,7 +39,6 @@ from .calendar import (
 from .quality import (
     CHECKIN_JPEG_QUALITY,
     DEFAULT_CHECKIN_RENDER_TIER,
-    CheckinRenderTier,
     checkin_render_fallbacks,
     get_checkin_render_tier,
     normalize_checkin_render_tier,
@@ -70,14 +70,8 @@ _CALENDAR_BG_RATIO_TOLERANCE = 0.10
 _CALENDAR_BG_ASPECT_PARAM = "gt1.7lt1.8"
 
 
-try:
-    from ..pixiv.index import ordered_by_unused
-    from ..pixiv.usage import usage_id
-    from ..pixiv.downloader import cleanup
-except ImportError:  # Direct imports used by the test suite.
-    from pixiv.index import ordered_by_unused
-    from pixiv.usage import usage_id
-    from pixiv.downloader import cleanup
+from ..pixiv.usage import usage_id
+from ..pixiv.downloader import cleanup
 
 
 LOG_PREFIX = "[GetPx]"
@@ -105,7 +99,6 @@ class CheckinArtworkMixin:
         illust.setdefault("user", {"name": background.author})
         await self._record_image_usage(
             event,
-            background.source,
             illust,
             feature="checkin",
             user_id=str(event.get_sender_id() or ""),
@@ -373,29 +366,6 @@ class CheckinArtworkMixin:
             getattr(record, "render_tier", DEFAULT_CHECKIN_RENDER_TIER)
         )
 
-    @staticmethod
-    def _cache_get_for_tier(cache, date_key: str, cache_key: str, spec):
-        return cache.get(
-            date_key,
-            cache_key,
-            expected_size=spec.expected_size,
-        )
-
-    @staticmethod
-    async def _cache_store_for_tier(
-        cache,
-        date_key: str,
-        cache_key: str,
-        renderer,
-        spec: CheckinRenderTier,
-    ):
-        return await cache.store(
-            date_key,
-            cache_key,
-            renderer,
-            expected_size=spec.expected_size,
-        )
-
     async def _get_cached_checkin_card(
         self,
         event: AstrMessageEvent,
@@ -424,11 +394,7 @@ class CheckinArtworkMixin:
                 safety_identity=safety_identity,
             )
             cached = await asyncio.to_thread(
-                self._cache_get_for_tier,
-                cache,
-                record.date_key,
-                cache_key,
-                spec,
+                cache.get, record.date_key, cache_key, expected_size=spec.expected_size,
             )
             if cached is not None:
                 logger.debug(
@@ -515,12 +481,8 @@ class CheckinArtworkMixin:
                         safety_identity=safety_identity,
                     )
                     card_path = Path(
-                        await self._cache_store_for_tier(
-                            cache,
-                            record.date_key,
-                            cache_key,
-                            render_card,
-                            spec,
+                        await cache.store(
+                            record.date_key, cache_key, render_card, expected_size=spec.expected_size
                         )
                     )
                 render_succeeded = True
@@ -651,11 +613,6 @@ class CheckinArtworkMixin:
             )
             return None
         try:
-            from PIL import Image as PILImage
-        except ImportError:
-            logger.warning(f"{LOG_PREFIX} 未安装 Pillow\uff0c跳过背景完整性校验")
-            return resolved
-        try:
             with PILImage.open(resolved) as img:
                 img.verify()
         except Exception:
@@ -664,6 +621,37 @@ class CheckinArtworkMixin:
             )
             return None
         return resolved
+
+    async def _background_candidates(
+        self, items, policy, used_ids: set[str], *, ratio: float, tolerance: float,
+        allow_reuse: bool = False,
+    ) -> tuple[list[dict], str]:
+        """两类背景共用安全与比例检查，只有日历允许在全用过时复用。"""
+        if self._cfg_bool("filter_manga", True):
+            items = self._filter_manga(items)
+        items = await self._filter_blacklisted_illusts(items, policy)
+        items = filter_illusts_by_aspect_ratio(items, ratio, tolerance)
+        if not items:
+            return [], "filtered_out"
+        fresh = [
+            item for item in items if usage_id(item.get("id")) not in used_ids
+        ]
+        if fresh or allow_reuse:
+            return fresh or items, ""
+        return [], "used_or_pending"
+
+    async def _background_allowed(self, illust: dict, illust_id: str, policy) -> bool:
+        if not illust_id:
+            return False
+        try:
+            reason = await self._blacklist_reason_for_illust(illust, illust_id, policy)
+        except RuntimeError as exc:
+            logger.warning(
+                f"{LOG_PREFIX} 背景安全检查不可用，跳过作品: "
+                f"illust_id={illust_id} error_type={type(exc).__name__}"
+            )
+            return False
+        return not reason
 
     async def _download_checkin_pixiv_background(
         self,
@@ -674,37 +662,30 @@ class CheckinArtworkMixin:
         preview_nonce: int = 0,
         preview_excluded_ids: set[str] | None = None,
         background_quality: str = "medium",
-        _selected_tag: str | None = None,
         _policy=None,
     ) -> CardBackground | None:
         if _policy is None:
             _policy = await self._content_safety_policy(event)
-        if _selected_tag is None:
-            tag_config = self._cfg_str("checkin_background_tag", "")
-            for selected_tag in self._checkin_background_tag_candidates(tag_config):
-                if not selected_tag and tag_config.strip():
-                    logger.info(f"{LOG_PREFIX} 签到标签未取得背景，尝试随机推荐: fallback=untagged")
-                background = await self._download_checkin_pixiv_background(
-                    event,
-                    record,
-                    claim_usage=claim_usage,
-                    preview_nonce=preview_nonce,
-                    preview_excluded_ids=preview_excluded_ids,
-                    background_quality=background_quality,
-                    _selected_tag=selected_tag,
-                    _policy=_policy,
-                )
-                if background is not None:
-                    return background
-            return None
+        tag_config = self._cfg_str("checkin_background_tag", "")
+        for tag in self._checkin_background_tag_candidates(tag_config):
+            if not tag and tag_config.strip():
+                logger.info(f"{LOG_PREFIX} 签到标签未取得背景，尝试随机推荐: fallback=untagged")
+            background = await self._download_background_for_tag(
+                event, record, tag, policy=_policy, claim_usage=claim_usage,
+                preview_nonce=preview_nonce, preview_excluded_ids=preview_excluded_ids,
+                background_quality=background_quality,
+            )
+            if background is not None:
+                return background
+        return None
 
-        selected_tag = _selected_tag
-
-        source_key = ""
-        used_ids: set[str] = {usage_id(value) for value in preview_excluded_ids or ()}
-        used_source_key = ""
-        illusts: list[dict] = []
-        raw_count = 0
+    async def _download_background_for_tag(
+        self, event: AstrMessageEvent, record, selected_tag: str, *,
+        policy, claim_usage: bool, preview_nonce: int,
+        preview_excluded_ids: set[str] | None, background_quality: str,
+    ) -> CardBackground | None:
+        used_ids = {usage_id(value) for value in preview_excluded_ids or ()}
+        used_ids.update(await self._checkin_background_used_ids(event))
         request_state = SourceRequest()
         page_attempt = 0
         while page_attempt < CHECKIN_BACKGROUND_PAGE_ATTEMPTS:
@@ -714,7 +695,7 @@ class CheckinArtworkMixin:
                     event, selected_tag, count=20,
                     aspect_ratio=CHECKIN_ARTWORK_ASPECT_PARAM,
                     use_page_cursor=not preview_nonce, feature="checkin",
-                    policy=_policy, request_state=request_state,
+                    policy=policy, request_state=request_state,
                 )
             except Exception as exc:
                 logger.warning(
@@ -723,30 +704,21 @@ class CheckinArtworkMixin:
                 )
                 return None
             page_attempt += 1 + int(request_state.retried_first_page and not retried_home)
-            if source_key != used_source_key:
-                used_ids = {usage_id(value) for value in preview_excluded_ids or ()}
-                used_ids.update(await self._checkin_background_used_ids(event, source_key))
-                used_source_key = source_key
-            if self._cfg_bool("filter_manga", True):
-                illusts = self._filter_manga(illusts)
             try:
-                illusts = await self._filter_blacklisted_illusts(illusts, _policy)
+                illusts, reason = await self._background_candidates(
+                    illusts, policy, used_ids,
+                    ratio=CHECKIN_ARTWORK_TARGET_RATIO,
+                    tolerance=CHECKIN_ARTWORK_TOLERANCE,
+                )
             except RuntimeError as exc:
                 logger.warning(
                     f"{LOG_PREFIX} 签到背景安全检查不可用，本阶段停止选图: error_type={type(exc).__name__}"
                 )
                 return None
-            illusts = filter_illusts_by_aspect_ratio(
-                illusts, CHECKIN_ARTWORK_TARGET_RATIO, CHECKIN_ARTWORK_TOLERANCE,
-            )
-            reason = "empty_batch" if raw_count == 0 else "filtered_out" if not illusts else "used_or_pending"
-            fresh = [
-                illust for illust in ordered_by_unused(illusts, used_ids)
-                if usage_id(illust.get("id")) not in used_ids
-            ]
-            if fresh:
-                illusts = fresh
+            if illusts:
                 break
+            if raw_count == 0:
+                reason = "empty_batch"
             if not preview_nonce and self.image_index is not None and request_state.source == "pixiv":
                 await self._save_checkin_page_cursor(event, source_key, request_state)
             logger.info(
@@ -774,31 +746,11 @@ class CheckinArtworkMixin:
         timeout_sec = self._cfg_float("request_timeout", 30.0, 5.0, 120.0)
         for idx, illust in enumerate(ordered[:8], 1):
             illust_id = str(illust.get("id") or "")
-            if not illust_id:
-                continue
-            try:
-                reason = await self._blacklist_reason_for_illust(
-                    illust, illust_id, _policy
-                )
-            except RuntimeError as exc:
-                # 自定义安全词/黑名单读取失败时 fail-closed：不放过该候选，
-                # 跳过去试下一个；若所有候选都不可用则回退占位图。
-                logger.warning(
-                    f"{LOG_PREFIX} 签到背景安全检查不可用，跳过作品: "
-                    f"illust_id={illust_id} error_type={type(exc).__name__}"
-                )
-                continue
-            if reason:
-                logger.debug(
-                    f"{LOG_PREFIX} 签到背景跳过: reason=content_policy "
-                    f"illust_id={illust_id}"
-                )
+            if not await self._background_allowed(illust, illust_id, policy):
                 continue
             claimed = False
             if claim_usage:
-                claimed = await self._claim_checkin_background_usage(
-                    event, source_key, illust_id
-                )
+                claimed = await self._claim_checkin_background_usage(event, illust_id)
                 if not claimed:
                     logger.debug(
                         f"{LOG_PREFIX} 签到背景候选未取得占用: illust_id={illust_id} reason=claim_rejected"
@@ -852,9 +804,7 @@ class CheckinArtworkMixin:
                 if not background_ready:
                     cleanup(path)
                     if claimed:
-                        await self._release_checkin_background_usage(
-                            event, source_key, illust_id
-                        )
+                        await self._release_checkin_background_usage(event, illust_id)
         if not preview_nonce and len(ordered) <= 8 and request_state.source == "pixiv":
             await self._save_checkin_page_cursor(event, source_key, request_state)
         logger.info(
@@ -881,14 +831,13 @@ class CheckinArtworkMixin:
         return candidates + [""]
 
     async def _claim_checkin_background_usage(
-        self, event: AstrMessageEvent, source_key: str, illust_id: str
+        self, event: AstrMessageEvent, illust_id: str
     ) -> bool:
-        if self.image_index is None or not source_key or not illust_id:
+        if self.image_index is None or not illust_id:
             return True
         try:
             claimed = await self.image_index.claim_usage(
                 scope=self._event_scope(event),
-                source_key=source_key,
                 illust_id=illust_id,
                 feature="checkin_pending",
                 user_id=str(event.get_sender_id() or ""),
@@ -896,7 +845,6 @@ class CheckinArtworkMixin:
             logger.debug(
                 f"{LOG_PREFIX} 签到背景占用结果: "
                 f"result={'claimed' if claimed else 'duplicate'} "
-                f"source={source_key.partition(':')[0] or 'unknown'} "
                 f"illust_id={illust_id}"
             )
             return claimed
@@ -908,20 +856,18 @@ class CheckinArtworkMixin:
             return False
 
     async def _release_checkin_background_usage(
-        self, event: AstrMessageEvent, source_key: str, illust_id: str
+        self, event: AstrMessageEvent, illust_id: str
     ) -> None:
-        if self.image_index is None or not source_key or not illust_id:
+        if self.image_index is None or not illust_id:
             return
         try:
             await self.image_index.release_usage(
                 scope=self._event_scope(event),
-                source_key=source_key,
                 illust_id=illust_id,
                 feature="checkin_pending",
             )
             logger.debug(
                 f"{LOG_PREFIX} 签到背景占用已释放: "
-                f"source={source_key.partition(':')[0] or 'unknown'} "
                 f"illust_id={illust_id}"
             )
         except Exception as exc:
@@ -940,9 +886,7 @@ class CheckinArtworkMixin:
             or not background.illust_id
         ):
             return
-        await self._release_checkin_background_usage(
-            event, background.source, background.illust_id
-        )
+        await self._release_checkin_background_usage(event, background.illust_id)
 
     async def _prepare_checkin_calendar_background(
         self,
@@ -974,42 +918,22 @@ class CheckinArtworkMixin:
                 f"error_type={type(exc).__name__}"
             )
             return CardBackground(mode="fallback", source="fallback")
-        if self._cfg_bool("filter_manga", True):
-            illusts = self._filter_manga(illusts)
         try:
-            illusts = await self._filter_blacklisted_illusts(illusts, policy)
+            ordered, _ = await self._background_candidates(
+                illusts, policy, await self._checkin_background_used_ids(event),
+                ratio=_CALENDAR_BG_RATIO, tolerance=_CALENDAR_BG_RATIO_TOLERANCE,
+                allow_reuse=True,
+            )
         except RuntimeError as exc:
             logger.warning(
                 f"{LOG_PREFIX} 日历背景安全检查不可用，使用无图兜底: "
                 f"error_type={type(exc).__name__}"
             )
             return CardBackground(mode="fallback", source="fallback")
-        # Pixiv 路径不经过 API 端筛选，本地按 16:9±0.1 复核。
-        illusts = filter_illusts_by_aspect_ratio(
-            illusts, _CALENDAR_BG_RATIO, _CALENDAR_BG_RATIO_TOLERANCE
-        )
-        used_ids = set(await self._checkin_background_used_ids(event, source_key))
-        ordered = [
-            illust
-            for illust in ordered_by_unused(illusts, used_ids)
-            if str(illust.get("id") or "") not in used_ids
-        ] or illusts
         timeout_sec = self._cfg_float("request_timeout", 30.0, 5.0, 120.0)
         for illust in ordered[:8]:
             illust_id = str(illust.get("id") or "")
-            if not illust_id:
-                continue
-            try:
-                reason = await self._blacklist_reason_for_illust(
-                    illust, illust_id, policy
-                )
-            except RuntimeError as exc:
-                logger.warning(
-                    f"{LOG_PREFIX} 日历背景安全检查不可用，跳过作品: "
-                    f"illust_id={illust_id} error_type={type(exc).__name__}"
-                )
-                continue
-            if reason:
+            if not await self._background_allowed(illust, illust_id, policy):
                 continue
             try:
                 path, actual_q, file_size = await self.downloader.download_for_send(
@@ -1099,23 +1023,19 @@ class CheckinArtworkMixin:
             options=options,
         )
 
-    async def _checkin_background_used_ids(
-        self, event: AstrMessageEvent, source_key: str
-    ) -> set[str]:
-        used_ids: set[str] = set()
-        if self.image_index is not None:
-            try:
-                used_ids.update(
-                    await self.image_index.get_used_illust_ids(
-                        self._event_scope(event), source_key, feature="checkin"
-                    )
-                )
-            except Exception as e:
-                logger.warning(
-                    f"{LOG_PREFIX} 签到背景读取去重索引失败: "
-                    f"error_type={type(e).__name__}"
-                )
-        return used_ids
+    async def _checkin_background_used_ids(self, event: AstrMessageEvent) -> set[str]:
+        if self.image_index is None:
+            return set()
+        try:
+            return await self.image_index.get_used_illust_ids(
+                self._event_scope(event), feature="checkin"
+            )
+        except Exception as exc:
+            logger.warning(
+                f"{LOG_PREFIX} 签到背景读取去重索引失败: "
+                f"error_type={type(exc).__name__}"
+            )
+            return set()
 
     def _checkin_avatar_url(self, event: AstrMessageEvent) -> str:
         user_id = str(event.get_sender_id() or "")

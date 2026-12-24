@@ -2,9 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-from datetime import date, timedelta
 from pathlib import Path
-import re
 import time
 
 from astrbot.api import logger
@@ -17,28 +15,19 @@ from .calendar import (
     calendar_output_size,
     collect_calendar_events,
 )
-try:
-    from ..pixiv.downloader import cleanup
-except ImportError:  # Direct imports used by the test suite.
-    from pixiv.downloader import cleanup
+from ..pixiv.downloader import cleanup
 
 from .models import (
     ACHIEVEMENTS,
-    BOOST_MULTIPLIER,
     CheckinProfile,
     CheckinRecord,
     CheckinResult,
 )
 from .rules import (
-    LEGACY_REWARD_SETTINGS,
     CheckinRewardSettings,
     affection_level,
-    boost_status_text,
-    calculate_checkin_reward,
+    build_daily_record,
     daily_base_reward,
-    daily_note,
-    is_boost_active,
-    parse_date,
     recorded_streak_event,
 )
 from .store import CheckinStore
@@ -47,7 +36,6 @@ from .birthday import parse_month_day
 from .card import CardBackground
 from .quality import get_checkin_render_tier
 from .snapshot import dump_checkin_snapshot_json
-from .themes import get_checkin_theme
 
 
 LOG_PREFIX = "[GetPx]"
@@ -78,7 +66,7 @@ class CheckinCommandMixin:
         return self._write_checkin_snapshot_file(snapshot, prefix=prefix)
 
     def _write_checkin_snapshot_file(
-        self, snapshot: dict[str, object], *, prefix: str
+        self, snapshot: dict[str, object], *, prefix: str, prune: bool = True
     ) -> Path:
         backup_dir = self._checkin_backup_dir()
         payload = dump_checkin_snapshot_json(snapshot)
@@ -87,15 +75,16 @@ class CheckinCommandMixin:
             try:
                 with file_path.open("x", encoding="utf-8") as handle:
                     handle.write(payload)
-                self._prune_checkin_backups(keep=file_path)
+                if prune:
+                    self._prune_checkin_backups(keep=file_path)
                 return file_path
             except FileExistsError:
                 continue
         raise RuntimeError("无法创建唯一的签到备份文件")
 
     def _prune_checkin_backups(self, *, keep: Path | None = None) -> None:
-        backup_dir = self._checkin_backup_dir()
         try:
+            backup_dir = self._checkin_backup_dir()
             candidates = sorted(
                 (
                     item
@@ -131,26 +120,21 @@ class CheckinCommandMixin:
             )
 
     async def _read_uploaded_file_bytes(self, upload) -> bytes:
-        filename = str(getattr(upload, "filename", "") or "").strip() or "upload.json"
-        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(filename).name)
-        temp_path = self._checkin_backup_dir() / f".upload-{time.time_ns()}-{safe_name}"
+        limit = MAX_CHECKIN_BACKUP_BYTES
         content_length = getattr(upload, "content_length", None)
-        if (
-            isinstance(content_length, int)
-            and content_length > MAX_CHECKIN_BACKUP_BYTES
-        ):
+        if isinstance(content_length, int) and content_length > limit:
             raise ValueError("签到备份文件不能超过 5 MiB")
-        try:
-            total = 0
-            with temp_path.open("xb") as handle:
-                while chunk := upload.stream.read(64 * 1024):
-                    total += len(chunk)
-                    if total > MAX_CHECKIN_BACKUP_BYTES:
-                        raise ValueError("签到备份文件不能超过 5 MiB")
-                    handle.write(chunk)
-            return temp_path.read_bytes()
-        finally:
-            cleanup(str(temp_path))
+
+        def read_bounded() -> bytes:
+            data = bytearray()
+            while len(data) <= limit:
+                chunk = upload.stream.read(min(64 * 1024, limit + 1 - len(data)))
+                if not chunk:
+                    return bytes(data)
+                data.extend(chunk)
+            raise ValueError("签到备份文件不能超过 5 MiB")
+
+        return await asyncio.to_thread(read_bounded)
 
     async def _handle_checkin_preview(self, event: AstrMessageEvent):
         if self.checkin_store is None:
@@ -312,63 +296,10 @@ class CheckinCommandMixin:
         bot_name: str,
         reward_settings: CheckinRewardSettings | None = None,
     ) -> CheckinRecord:
-        today = date.fromisoformat(date_key)
-        previous_date = parse_date(profile.last_checkin_date)
-        streak_days = (
-            profile.streak_days + 1 if previous_date == today - timedelta(days=1) else 1
-        )
-        base_coins, base_affection = daily_base_reward(profile.user_id, date_key)
-        boost_active = is_boost_active(profile, date_key)
-        policy = (
-            LEGACY_REWARD_SETTINGS
-            if reward_settings is None
-            else reward_settings
-        )
-        reward = calculate_checkin_reward(
-            user_id=profile.user_id,
-            date_key=date_key,
-            base_coins=base_coins,
-            base_affection=base_affection,
-            streak_days=streak_days,
-            affection=profile.affection,
-            boost_active=boost_active,
-            reward_settings=policy,
-        )
-        base_coins = reward.base_coins
-        bonus_coins = reward.bonus_coins
-        bonus_affection = reward.bonus_affection
-        affection_reward = reward.affection_reward
-        coins_reward = reward.coins_reward
-        return CheckinRecord(
-            date_key=date_key,
-            user_id=profile.user_id,
-            username=username,
-            bot_name=bot_name,
-            base_coins=base_coins,
-            bonus_coins=bonus_coins,
-            coins_reward=coins_reward,
-            base_affection=base_affection,
-            bonus_affection=bonus_affection,
-            affection_reward=affection_reward,
-            boost_active=boost_active,
-            boost_multiplier=BOOST_MULTIPLIER if boost_active else 1.0,
-            total_coins_after=profile.coins + coins_reward,
-            total_affection_after=round(profile.affection + affection_reward, 2),
-            total_days_after=profile.total_days + 1,
-            streak_days_after=streak_days,
-            note=daily_note(
-                profile.user_id,
-                date_key,
-                streak_days,
-                milestone=reward.streak_milestone,
-            ),
-            background_mode="",
-            background_source="",
-            background_illust_id="",
-            background_title="",
-            background_author="",
-            created_at=now,
-            updated_at=now,
+        return build_daily_record(
+            profile=profile, date_key=date_key, now=now, username=username,
+            bot_name=bot_name, reward_settings=reward_settings,
+            base_reward=daily_base_reward(profile.user_id, date_key),
         )
 
     async def _handle_checkin_export(self, event: AstrMessageEvent):
@@ -399,14 +330,6 @@ class CheckinCommandMixin:
     async def _handle_checkin_ranking(
         self, event: AstrMessageEvent, mode: str = ""
     ) -> str:
-        enabled, reason = await checkin_enabled_for_event(self, event)
-        if not enabled:
-            return reason
-        if self.checkin_store is None:
-            return "签到数据尚未初始化，请稍后再试"
-        group_id, group_name, _platform = self._event_group_context(event)
-        if not group_id:
-            return "签到排行只能在群聊中查看"
         aliases = {
             "": "today",
             "今日": "today",
@@ -418,103 +341,61 @@ class CheckinCommandMixin:
             "累计": "total",
             "总榜": "total",
         }
-        ranking_type = aliases.get(str(mode or "").strip())
-        if ranking_type is None:
-            return "请使用：签到排行 今日、月榜、连签或累计"
-        result = await self.checkin_store.get_group_ranking(
-            group_id=group_id,
-            ranking_type=ranking_type,
-            limit=10,
+        ranking_type = aliases.get(str(mode or "").strip(), "")
+        result = await self._get_checkin_ranking_payload(
+            event, ranking_type=ranking_type, limit=10
         )
+        if result["status"] == "invalid_request":
+            return "请使用：签到排行 今日、月榜、连签或累计"
+        if result["status"] != "ok":
+            return result["message"]
         titles = {
             "today": "今日签到",
             "month": "本月签到",
             "streak": "连续签到",
             "total": "累计签到",
         }
-        units = {"month": "天", "streak": "天", "total": "天"}
-        lines = [f"{group_name} · {titles[ranking_type]}排行"]
-        entries = result["entries"]
-        if not entries:
+        lines = [f"{result['group_name']} · {titles[ranking_type]}排行"]
+        if not result["entries"]:
             return lines[0] + "\n还没有签到记录"
-        for entry in entries:
-            if ranking_type == "today":
-                value = str(entry["value"])[11:19]
-            else:
-                value = f"{entry['value']}{units[ranking_type]}"
-            lines.append(f"{entry['rank']:>2}. {entry['username']}  {value}")
-        sender_id = str(event.get_sender_id() or "")
-        own = next(
-            (item for item in result["all_entries"] if item["user_id"] == sender_id),
-            None,
-        )
-        if own is None:
+        unit = "" if ranking_type == "today" else "天"
+        for entry in result["entries"]:
+            lines.append(
+                f"{entry['rank']:>2}. {entry['username']}  {entry['value']}{unit}"
+            )
+        rank = result["self_rank"]
+        if rank is None:
             lines.append("\n你暂未进入本榜")
-        elif int(own["rank"]) > 10:
-            lines.append(f"\n你的名次：第 {own['rank']} 名")
+        elif rank > 10:
+            lines.append(f"\n你的名次：第 {rank} 名")
         return "\n".join(lines)
 
     async def _handle_checkin_status(self, event: AstrMessageEvent):
-        enabled, reason = await checkin_enabled_for_event(self, event)
-        if not enabled:
-            yield event.plain_result(reason)
-            return
-        if self.checkin_store is None:
-            yield event.plain_result("签到数据尚未初始化，请稍后再试")
-            return
-        user_id = str(event.get_sender_id() or "")
-        if not user_id:
-            yield event.plain_result("无法识别用户 ID，暂时不能查看签到状态")
-            return
         try:
-            profile = await self.checkin_store.get_profile(user_id)
-            preference = await self.checkin_store.get_user_preference(user_id)
-        except Exception as e:
-            logger.warning(
-                f"{LOG_PREFIX} 读取签到状态失败: "
-                f"error_type={type(e).__name__}"
-            )
+            status = await self._get_checkin_status_payload(event)
+        except Exception as exc:
+            logger.warning(f"{LOG_PREFIX} 读取签到状态失败: error_type={type(exc).__name__}")
             yield event.plain_result("读取签到状态失败，请稍后再试")
             return
-        level = affection_level(profile.affection)
-        today = CheckinStore.today_key()
-        signed_today = profile.last_checkin_date == today
+        if status["status"] != "ok":
+            message = (
+                "无法识别用户 ID，暂时不能查看签到状态"
+                if status["status"] == "invalid_request" else status["message"]
+            )
+            yield event.plain_result(message)
+            return
         lines = [
             "签到状态",
-            f"UID: {profile.user_id}",
-            f"今日: {'已签到' if signed_today else '未签到'}",
-            f"累计签到: {profile.total_days} 天",
-            f"连续签到: {profile.streak_days} 天",
-            f"金币: {profile.coins}",
-            f"签到主题: {get_checkin_theme(preference.current_theme_id).name}",
-            f"好感度: {profile.affection:.2f}（{level['name']}）",
-            f"好感度加持: {boost_status_text(profile, today)}",
+            f"UID: {event.get_sender_id()}",
+            f"今日: {'已签到' if status['signed_today'] else '未签到'}",
+            f"累计签到: {status['total_days']} 天",
+            f"连续签到: {status['streak_days']} 天",
+            f"金币: {status['coins']}",
+            f"签到主题: {status['current_theme']}",
+            f"好感度: {status['affection']:.2f}（{status['relationship_level']}）",
+            f"好感度加持: {status['boost_status'] if status['profile_exists'] else '无加持'}",
         ]
-        quota_line = await self._omnidraw_quota_status(event, user_id)
-        if quota_line:
-            lines.append(quota_line)
         yield event.plain_result("\n".join(lines))
-
-    async def _omnidraw_quota_status(
-        self, event: AstrMessageEvent, user_id: str
-    ) -> str:
-        """读取万象画卷当日生图额度（如有安装且启用）。"""
-        bridge = getattr(self, "_omnidraw_bridge", None)
-        if bridge is None:
-            return ""
-        try:
-            status = bridge.snapshot(user_id, str(event.get_group_id() or ""))
-        except Exception:
-            return ""
-        if not status.available:
-            return ""
-        if status.unlimited:
-            return "生图额度: 不限额"
-        base_left = max(0, status.base_limit - status.used)
-        bonus_left = max(0, status.remaining - base_left)
-        if base_left > 0:
-            return f"生图额度: 基础 {base_left} 张，今日限时 {bonus_left} 张，当日有效"
-        return f"生图额度: 今日额度 {bonus_left} 张，当日有效"
 
     async def _handle_checkin_birthday(
         self, event: AstrMessageEvent, action: str, value: str

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 from dataclasses import asdict, is_dataclass
 from datetime import date, datetime, timedelta
 import hashlib
@@ -41,7 +42,7 @@ class CheckinCardCache:
         self._locks: dict[str, asyncio.Lock] = {}
         self._last_cleanup_date: date | None = None
         self._active_store_lock = threading.Lock()
-        self._active_store_dates: dict[str, int] = {}
+        self._active_store_dates: dict[str, Counter[str]] = {}
 
     @staticmethod
     def cache_key(
@@ -114,9 +115,7 @@ class CheckinCardCache:
         final_path = self._cache_path(date_key, key)
         with self._active_store_lock:
             lock = self._locks.setdefault(f"{date_key}:{key}", asyncio.Lock())
-            self._active_store_dates[date_key] = (
-                self._active_store_dates.get(date_key, 0) + 1
-            )
+            self._active_store_dates.setdefault(date_key, Counter())[key] += 1
         try:
             async with lock:
                 cached = await asyncio.to_thread(
@@ -167,7 +166,7 @@ class CheckinCardCache:
                 )
                 return stored
         finally:
-            self._end_store(date_key)
+            self._end_store(date_key, key)
 
     def get_background(self, date_key: str, key: str) -> CardBackground | None:
         """Read the background summary for a daily safety variant."""
@@ -199,7 +198,7 @@ class CheckinCardCache:
         }
         temporary = None
         with self._active_store_lock:
-            self._active_store_dates[date_key] = self._active_store_dates.get(date_key, 0) + 1
+            self._active_store_dates.setdefault(date_key, Counter())[key] += 1
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(
@@ -216,7 +215,7 @@ class CheckinCardCache:
                 if temporary is not None:
                     temporary.unlink(missing_ok=True)
             finally:
-                self._end_store(date_key)
+                self._end_store(date_key, key)
 
     def cleanup_expired(
         self,
@@ -317,13 +316,58 @@ class CheckinCardCache:
             self._last_cleanup_date = current
         return removed
 
-    def _end_store(self, date_key: str) -> None:
+    def clear(self) -> tuple[int, int, int]:
+        """Return bytes freed, files deleted and active files skipped."""
+        freed = deleted = skipped = 0
+        # 同一把锁覆盖活跃键检查和删除，避免渲染或原子写入在两者之间启动。
         with self._active_store_lock:
-            remaining = self._active_store_dates.get(date_key, 0) - 1
-            if remaining > 0:
-                self._active_store_dates[date_key] = remaining
-            else:
-                self._active_store_dates.pop(date_key, None)
+            if not self.root.exists():
+                return 0, 0, 0
+            for directory in self.root.iterdir():
+                if directory.is_symlink() or _directory_date(directory.name) is None:
+                    continue
+                try:
+                    if not directory.is_dir() or _inside(directory, self.root) != directory:
+                        continue
+                    active = self._active_store_dates.get(directory.name, {})
+                    for path in directory.iterdir():
+                        if path.suffix not in {".jpg", ".json", ".tmp"}:
+                            continue
+                        # JPEG 与摘要共用键，临时文件名为 .<key>.<随机串>.tmp。
+                        key = path.name.lstrip(".").partition(".")[0]
+                        if key in active:
+                            skipped += 1
+                            continue
+                        try:
+                            if path.is_symlink() or not path.is_file():
+                                continue
+                            size = path.stat().st_size
+                            path.unlink()
+                        except OSError as exc:
+                            logger.warning(
+                                f"{LOG_PREFIX} 签到卡缓存清理失败: stage=remove_file "
+                                f"error_type={type(exc).__name__}"
+                            )
+                            continue
+                        freed += size
+                        deleted += 1
+                    if not active and not any(directory.iterdir()):
+                        directory.rmdir()
+                except (OSError, ValueError) as exc:
+                    logger.warning(
+                        f"{LOG_PREFIX} 签到卡缓存清理失败: stage=clear_directory "
+                        f"error_type={type(exc).__name__}"
+                    )
+        return freed, deleted, skipped
+
+    def _end_store(self, date_key: str, key: str) -> None:
+        with self._active_store_lock:
+            active = self._active_store_dates[date_key]
+            active[key] -= 1
+            if not active[key]:
+                del active[key]
+            if not active:
+                del self._active_store_dates[date_key]
 
     def _cache_path(self, date_key: str, key: str) -> Path:
         normalized_date = _validated_date_key(date_key)

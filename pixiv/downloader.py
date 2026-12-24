@@ -256,8 +256,7 @@ class ImageDownloader:
             try:
                 for path in self.temp_dir.glob("get_px_*"):
                     if path.is_file():
-                        remaining = path.stat().st_mtime + DELIVERY_FILE_GRACE_SECONDS - time.time()
-                        pending.append((str(path), min(DELIVERY_FILE_GRACE_SECONDS, max(0, remaining))))
+                        pending.append((str(path), cleanup_delay(path.stat().st_mtime)))
             except OSError as exc:
                 logger.warning(
                     f"{LOG_PREFIX} 恢复临时图片清理失败: error_type={type(exc).__name__}"
@@ -459,24 +458,6 @@ class ImageDownloader:
         raise RuntimeError("无可下载 URL")
 
 
-def _quality_from_url(url: str) -> str:
-    return (
-        "original"
-        if "original" in url
-        else "large"
-        if "large" in url
-        else "square_medium"
-        if "square_medium" in url
-        else "medium"
-        if "medium" in url
-        else "square_medium"
-    )
-
-
-def pick_image_url(illust: dict, quality: str = "original") -> str:
-    return next((url for _, url in iter_image_quality_urls(illust, quality)), "")
-
-
 def iter_image_quality_urls(
     illust: dict, quality: str = "original"
 ) -> Iterable[tuple[str, str]]:
@@ -509,6 +490,12 @@ def pick_image_url_exact(illust: dict, quality: str) -> str:
         return first_urls.get(quality, "")
 
     return ""
+
+
+def cleanup_delay(modified_at: float) -> float:
+    """Remaining grace period for a downloaded file, bounded after clock changes."""
+    remaining = modified_at + DELIVERY_FILE_GRACE_SECONDS - time.time()
+    return min(DELIVERY_FILE_GRACE_SECONDS, max(0, remaining))
 
 
 def cleanup(path: str):

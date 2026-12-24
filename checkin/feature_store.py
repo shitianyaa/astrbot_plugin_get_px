@@ -12,6 +12,7 @@ from .models import (
     CheckinUserPreference,
     ThemePurchaseResult,
 )
+from .record_store import _ensure_user
 from .snapshot import (
     clean_event_name as _clean_event_name,
     validate_global_event_date as _validate_global_event_date,
@@ -155,21 +156,7 @@ class FeatureStoreMixin:
             raise ValueError("user_id is required")
         now = self.now_iso()
         with closing(self._connect()) as conn:
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO checkin_users
-                (user_id, created_at, updated_at) VALUES (?, ?, ?)
-                """,
-                (user_id, now, now),
-            )
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO checkin_user_themes
-                    (user_id, theme_id, price_paid, acquired_at)
-                VALUES (?, 'default', 0, ?)
-                """,
-                (user_id, now),
-            )
+            _ensure_user(conn, user_id, now)
             conn.commit()
             row = conn.execute(
                 "SELECT * FROM checkin_users WHERE user_id = ?", (user_id,)
@@ -247,6 +234,7 @@ class FeatureStoreMixin:
         unlocked: list[str] = []
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
+            _ensure_user(conn, profile.user_id, now)
             for achievement_id, definition in ACHIEVEMENTS.items():
                 value = (
                     profile.total_days
@@ -265,22 +253,7 @@ class FeatureStoreMixin:
                 "SELECT selected_title_id FROM checkin_users WHERE user_id = ?",
                 (profile.user_id,),
             ).fetchone()
-            if preference is None:
-                conn.execute(
-                    "INSERT INTO checkin_users (user_id, created_at, updated_at) VALUES (?, ?, ?)",
-                    (profile.user_id, now, now),
-                )
-                conn.execute(
-                    """
-                    INSERT INTO checkin_user_themes
-                        (user_id, theme_id, price_paid, acquired_at)
-                    VALUES (?, 'default', 0, ?)
-                    """,
-                    (profile.user_id, now),
-                )
-                selected = ""
-            else:
-                selected = str(preference["selected_title_id"] or "")
+            selected = str(preference["selected_title_id"] or "")
             unlocked_rows = conn.execute(
                 "SELECT achievement_id FROM checkin_achievements WHERE user_id = ?",
                 (profile.user_id,),
@@ -335,7 +308,6 @@ class FeatureStoreMixin:
     def _list_owned_theme_ids_sync(self, user_id: str) -> tuple[str, ...]:
         if not user_id:
             return ()
-        self._get_or_create_preference_sync(user_id)
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 """
@@ -364,26 +336,7 @@ class FeatureStoreMixin:
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO checkin_users (
-                        user_id, coins, affection, total_days, streak_days,
-                        last_checkin_date, boost_start_date, boost_until_date,
-                        repeat_penalty_date, repeat_penalty_total,
-                        created_at, updated_at
-                    )
-                    VALUES (?, 0, 0, 0, 0, '', '', '', '', 0, ?, ?)
-                    """,
-                    (user_id, now, now),
-                )
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO checkin_user_themes
-                        (user_id, theme_id, price_paid, acquired_at)
-                    VALUES (?, 'default', 0, ?)
-                    """,
-                    (user_id, now),
-                )
+                _ensure_user(conn, user_id, now)
                 theme_row = conn.execute(
                     """
                     SELECT price, version FROM checkin_themes

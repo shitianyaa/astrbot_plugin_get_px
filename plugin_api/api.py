@@ -7,27 +7,16 @@ from io import BytesIO
 import json
 import math
 from pathlib import Path
-import time
 from typing import Any
 
 from astrbot.api import logger
 from quart import jsonify, request, send_file
 
-try:
-    from ..checkin import load_checkin_snapshot_json
-    from ..pixiv.downloader import cleanup, pick_image_url_exact
-    from ..pixiv.safety import matched_illustration_term, normalize_illust_ids
-    from ..group_safety import TERMS_KEY, IDS_KEY
-    from .web_api_compat import unregister_web_apis
-    from .settings import save_settings, settings_snapshot
-except ImportError:
-    # Direct imports used by the test suite.
-    from checkin import load_checkin_snapshot_json
-    from pixiv.downloader import cleanup, pick_image_url_exact
-    from pixiv.safety import matched_illustration_term, normalize_illust_ids
-    from group_safety import TERMS_KEY, IDS_KEY
-    from plugin_api.web_api_compat import unregister_web_apis
-    from plugin_api.settings import save_settings, settings_snapshot
+from ..pixiv.downloader import cleanup, cleanup_delay, pick_image_url_exact
+from ..pixiv.safety import matched_illustration_term, normalize_illust_ids
+from ..group_safety import TERMS_KEY, IDS_KEY
+from .web_api_compat import unregister_web_apis
+from .settings import save_settings, settings_snapshot
 
 
 class PluginWebApi:
@@ -46,9 +35,6 @@ class PluginWebApi:
         self.log_prefix = log_prefix
         self.internal_error_message = internal_error_message
         self._registered_routes: list[tuple[str, object, tuple[str, ...]]] = []
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self.plugin, name)
 
     def register(self) -> None:
         routes = (
@@ -137,7 +123,7 @@ class PluginWebApi:
         )
         for path, handler, methods, description in routes:
             route = f"/{self.plugin_name}/{path}"
-            self.context.register_web_api(route, handler, methods, description)
+            self.plugin.context.register_web_api(route, handler, methods, description)
             self._registered_routes.append((route, handler, tuple(methods)))
 
     def unregister(self) -> None:
@@ -150,7 +136,7 @@ class PluginWebApi:
         if not self._registered_routes:
             return
 
-        unregister_web_apis(self.context, tuple(self._registered_routes))
+        unregister_web_apis(self.plugin.context, tuple(self._registered_routes))
         self._registered_routes.clear()
 
     def internal_error(self, action: str, exc: Exception):
@@ -408,14 +394,7 @@ class PluginWebApi:
             )
             if illust is not None:
                 await self._try_save_blacklist_thumbnail(illust_id, illust)
-            record = next(
-                (
-                    item
-                    for item in await self.plugin.image_index.list_blacklist_illusts()
-                    if str(item.get("illust_id") or "") == illust_id
-                ),
-                None,
-            )
+            record = await self.plugin.image_index.get_blacklist_illust(illust_id)
             return jsonify({"success": True, "record": record})
         except Exception as exc:
             logger.warning(f"{self.log_prefix} 黑名单已保存，辅助信息更新失败: illust_id={illust_id} error_type={type(exc).__name__}")
@@ -537,6 +516,34 @@ class PluginWebApi:
         except Exception as exc:
             return self.internal_error("导出插件数据", exc)
 
+    async def _import_checkin_snapshot(self, snapshot) -> tuple[Path, dict]:
+        # 存储层在同一把锁内先备份再校验导入内容。拒绝无效快照时不能挤掉旧备份。
+        created: Path | None = None
+
+        def write_rollback(current: dict) -> Path:
+            nonlocal created
+            created = self.plugin._write_checkin_snapshot_file(
+                current, prefix="checkin-import-backup", prune=False
+            )
+            return created
+
+        try:
+            path, result = await self.plugin.checkin_store.import_snapshot_with_rollback(
+                snapshot, write_rollback
+            )
+        except ValueError:
+            if created is not None:
+                try:
+                    created.unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning(
+                        f"{self.log_prefix} 无效导入的回滚副本清理失败: "
+                        f"error_type={type(exc).__name__}"
+                    )
+            raise
+        await asyncio.to_thread(self.plugin._prune_checkin_backups, keep=path)
+        return path, result
+
     async def checkin_import(self):
         if self.plugin.checkin_store is None:
             return self._unavailable("签到数据尚未初始化")
@@ -561,21 +568,13 @@ class PluginWebApi:
                 f"{self.log_prefix} 开始导入签到 JSON 备份: "
                 f"size_bytes={len(raw)}"
             )
-            parsed = json.loads(raw.decode("utf-8-sig"))
-            if isinstance(parsed, dict) and parsed.get("kind") == "plugin_data_export":
-                if parsed.get("schema_version") != 1 or parsed.get("plugin_name") != self.plugin_name:
+            snapshot = json.loads(raw.decode("utf-8-sig"))
+            if isinstance(snapshot, dict) and snapshot.get("kind") == "plugin_data_export":
+                if snapshot.get("schema_version") != 1 or snapshot.get("plugin_name") != self.plugin_name:
                     raise ValueError("不支持的插件数据包")
-                # 只恢复签到；安全配置与旧档案均不允许通过导入改变。
-                raw = json.dumps(parsed.get("checkin"), ensure_ascii=False)
-            snapshot = load_checkin_snapshot_json(raw)
-            rollback_path, result = (
-                await self.plugin.checkin_store.import_snapshot_with_rollback(
-                    snapshot,
-                    lambda rollback: self.plugin._write_checkin_snapshot_file(
-                        rollback, prefix="checkin-import-backup"
-                    ),
-                )
-            )
+                # 只恢复签到；安全配置与旧档案不参与导入。
+                snapshot = snapshot.get("checkin")
+            rollback_path, result = await self._import_checkin_snapshot(snapshot)
             logger.info(
                 f"{self.log_prefix} 现有签到数据已备份: "
                 f"file={Path(rollback_path).name!r}"
@@ -700,33 +699,10 @@ class PluginWebApi:
         freed_bytes = 0
         deleted_files = 0
         skipped_active = 0
-        # ponytail: 10 分钟内修改过的临时文件视为活跃下载，跳过避免中断进行中的 /p 请求
-        staleness_threshold = time.time() - 600
-
-        # Clear checkin card cache (rendered JPEGs, never actively in use)
         checkin_cache = getattr(self.plugin, "checkin_cache", None)
-        if checkin_cache and hasattr(checkin_cache, "root") and checkin_cache.root.exists():
-            for p in list(checkin_cache.root.rglob("*")):
-                if p.is_file():
-                    try:
-                        size = p.stat().st_size
-                        p.unlink(missing_ok=True)
-                        freed_bytes += size
-                        deleted_files += 1
-                    except OSError as exc:
-                        logger.debug(
-                            f"{self.log_prefix} 清理卡片缓存跳过文件: "
-                            f"path={p}, error_type={type(exc).__name__}"
-                        )
-            # Remove empty subdirectories
-            for d in sorted(checkin_cache.root.glob("*"), reverse=True):
-                if d.is_dir():
-                    try:
-                        d.rmdir()
-                    except OSError:
-                        pass
+        if checkin_cache is not None:
+            freed_bytes, deleted_files, skipped_active = checkin_cache.clear()
 
-        # Clear temporary downloaded images (skip files modified in last 10 min)
         data_dir = getattr(self.plugin, "data_dir", None)
         tmp_dir = Path(data_dir) / "temp" if data_dir is not None else None
         if tmp_dir is not None and tmp_dir.exists():
@@ -734,10 +710,10 @@ class PluginWebApi:
                 if p.is_file():
                     try:
                         st = p.stat()
-                        if st.st_mtime > staleness_threshold:
+                        if cleanup_delay(st.st_mtime) > 0:
                             skipped_active += 1
                             continue
-                        p.unlink(missing_ok=True)
+                        p.unlink()
                         freed_bytes += st.st_size
                         deleted_files += 1
                     except OSError as exc:

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, fields
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import hashlib
 import math
 import random
@@ -189,6 +189,22 @@ def is_boost_active(profile: CheckinProfile, date_key: str | None = None) -> boo
     return bool(start and until and start <= today <= until)
 
 
+def boost_period(profile: CheckinProfile, date_key: str, days: int) -> tuple[date, date]:
+    """当天已签到则从明天起算；已有加持未结束时续期。"""
+    today = date.fromisoformat(date_key)
+    signed_today = profile.last_checkin_date == date_key
+    requested_start = today + timedelta(days=1 if signed_today else 0)
+    current_until = parse_date(profile.boost_until_date)
+    current_start = parse_date(profile.boost_start_date)
+    if current_until is not None and current_until >= requested_start:
+        start_date = current_start or requested_start
+        until_date = current_until + timedelta(days=days)
+    else:
+        start_date = requested_start
+        until_date = requested_start + timedelta(days=days - 1)
+    return start_date, until_date
+
+
 def boost_remaining_days(profile: CheckinProfile, date_key: str | None = None) -> int:
     today = date.fromisoformat(date_key or _today_key())
     until = parse_date(profile.boost_until_date)
@@ -289,6 +305,71 @@ def calculate_checkin_reward(
         coins_reward=coins_reward,
         affection_reward=affection_reward,
         streak_milestone=streak_milestone,
+    )
+
+
+def build_daily_record(
+    *,
+    profile: CheckinProfile,
+    date_key: str,
+    now: str,
+    username: str,
+    bot_name: str,
+    base_reward: tuple[int, float],
+    reward_settings: CheckinRewardSettings | None = None,
+) -> CheckinRecord:
+    today = date.fromisoformat(date_key)
+    previous_date = parse_date(profile.last_checkin_date)
+    streak_days = (
+        profile.streak_days + 1 if previous_date == today - timedelta(days=1) else 1
+    )
+    base_coins, base_affection = base_reward
+    boost_active = is_boost_active(profile, date_key)
+    policy = (
+        LEGACY_REWARD_SETTINGS
+        if reward_settings is None
+        else reward_settings
+    )
+    reward = calculate_checkin_reward(
+        user_id=profile.user_id,
+        date_key=date_key,
+        base_coins=base_coins,
+        base_affection=base_affection,
+        streak_days=streak_days,
+        affection=profile.affection,
+        boost_active=boost_active,
+        reward_settings=policy,
+    )
+    return CheckinRecord(
+        date_key=date_key,
+        user_id=profile.user_id,
+        username=username,
+        bot_name=bot_name,
+        base_coins=reward.base_coins,
+        bonus_coins=reward.bonus_coins,
+        coins_reward=reward.coins_reward,
+        base_affection=reward.base_affection,
+        bonus_affection=reward.bonus_affection,
+        affection_reward=reward.affection_reward,
+        boost_active=boost_active,
+        boost_multiplier=BOOST_MULTIPLIER if boost_active else 1.0,
+        total_coins_after=profile.coins + reward.coins_reward,
+        total_affection_after=round(profile.affection + reward.affection_reward, 2),
+        total_days_after=profile.total_days + 1,
+        streak_days_after=streak_days,
+        note=daily_note(
+            profile.user_id,
+            date_key,
+            streak_days,
+            milestone=reward.streak_milestone,
+        ),
+        background_mode="",
+        background_source="",
+        background_illust_id="",
+        background_title="",
+        background_author="",
+        created_at=now,
+        updated_at=now,
     )
 
 

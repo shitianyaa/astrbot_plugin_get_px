@@ -1,7 +1,7 @@
 """Check-in calendar view-model, event collection and self-contained template.
 
 This module feeds the ``签到日历 [YYYY-MM]`` T2I image card. The visual
-contract lives in ``templates/checkin_calendar/DESIGN_BRIEF.md`` (v1 定稿版);
+contract lives in ``docs/architecture.md``;
 any template, style or field change must bump ``CALENDAR_TEMPLATE_VERSION`` so
 stale cache images are re-rendered.
 """

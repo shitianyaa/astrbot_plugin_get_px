@@ -1,13 +1,14 @@
-"""只读签到状态、群排行与商店目录的结构化查询（供模型工具使用，不自动建档）。"""
+"""只读签到状态、群排行与商店目录的结构化查询（命令和工具共用，不自动建档）。"""
 
 from __future__ import annotations
+
+from dataclasses import dataclass
 
 from astrbot.api.event import AstrMessageEvent
 
 from .application import checkin_enabled_for_event
-from .models import ACHIEVEMENTS
+from .models import ACHIEVEMENTS, BOOST_PRODUCTS, CheckinProfile
 from .rules import affection_level, boost_status_text
-from .shop import build_checkin_shop_items
 from .store import CheckinStore
 from .themes import (
     CHECKIN_THEMES,
@@ -16,11 +17,82 @@ from .themes import (
 )
 
 
+@dataclass(frozen=True)
+class CheckinShopItem:
+    """A displayable shop entry with a stable identifier."""
+
+    item_id: str
+    category: str
+    command: str
+    name: str
+    price: int
+
+    @property
+    def price_label(self) -> str:
+        return "免费" if self.price <= 0 else f"{self.price} 金币"
+
+    def render_line(self) -> str:
+        detail = f"{self.name}，" if self.name else ""
+        return f"{self.command} - {detail}{self.price_label}"
+
+
+def build_checkin_shop_items(
+    refresh_cost: int,
+    theme_cost: int = 1500,
+) -> tuple[CheckinShopItem, ...]:
+    """Build the current catalog; add future products in this one registry."""
+    items = [
+        CheckinShopItem(
+            item_id=f"boost:{days}",
+            category="boost",
+            command=f"签到商店 加持 {days}",
+            name=f"{days} 天",
+            price=cost,
+        )
+        for days, cost in BOOST_PRODUCTS.items()
+    ]
+    items.append(
+        CheckinShopItem(
+            item_id="background:refresh",
+            category="background",
+            command="刷新背景",
+            name="",
+            price=max(0, int(refresh_cost)),
+        )
+    )
+    items.extend(
+        CheckinShopItem(
+            item_id=f"theme:{theme.theme_id}",
+            category="theme",
+            command=f"签到主题 购买 {theme.code}",
+            name=theme.name,
+            price=(
+                0
+                if theme.theme_id == DEFAULT_CHECKIN_THEME_ID
+                else max(0, int(theme_cost))
+            ),
+        )
+        for theme in CHECKIN_THEMES.values()
+        if theme.enabled
+    )
+    return tuple(items)
+
+
+def checkin_summary(profile: CheckinProfile | None, today: str) -> dict:
+    """从已有档案快照生成工具摘要，无需再次读取数据库。"""
+    return {
+        "signed_today": profile is not None and profile.last_checkin_date == today,
+        "total_days": profile.total_days if profile else 0,
+        "streak_days": profile.streak_days if profile else 0,
+        "coins": profile.coins if profile else 0,
+        "relationship_level": affection_level(profile.affection if profile else 0.0)["name"],
+    }
+
+
 class CheckinQueryMixin:
     """Provide read-only structured payloads for check-in status, ranking and shop."""
 
-    async def _get_checkin_status_payload(self, event: AstrMessageEvent) -> dict:
-        """只读返回当前用户签到状态结构化数据；不自动建档。"""
+    async def _checkin_query_error(self, event: AstrMessageEvent) -> dict | None:
         enabled, reason = await checkin_enabled_for_event(self, event)
         if not enabled:
             return {"status": "disabled", "enabled": False, "message": reason}
@@ -30,6 +102,13 @@ class CheckinQueryMixin:
                 "enabled": True,
                 "message": "签到数据尚未初始化，请稍后再试",
             }
+        return None
+
+    async def _get_checkin_status_payload(self, event: AstrMessageEvent) -> dict:
+        """只读返回当前用户签到状态结构化数据；不自动建档。"""
+        error = await self._checkin_query_error(event)
+        if error:
+            return error
         user_id = str(event.get_sender_id() or "")
         if not user_id:
             return {
@@ -39,57 +118,32 @@ class CheckinQueryMixin:
             }
         today = CheckinStore.today_key()
         profile = await self.checkin_store.find_profile(user_id)
-        quota_text = await self._omnidraw_quota_status(event, user_id)
-        if profile is None:
-            level = affection_level(0.0)
-            default_theme = get_checkin_theme("default")
-            payload = {
-                "status": "ok",
-                "enabled": True,
-                "profile_exists": False,
-                "signed_today": False,
-                "total_days": 0,
-                "streak_days": 0,
-                "coins": 0,
-                "affection": 0.0,
-                "relationship_level": level["name"],
-                "current_theme": default_theme.name,
-                "current_title": "",
-                "achievements_unlocked": 0,
-                "achievements_total": len(ACHIEVEMENTS),
-                "birthday": "",
-                "boost_status": "未开启",
-            }
-        else:
-            preference = await self.checkin_store.get_user_preference(user_id)
+        preference = None
+        unlocked = ()
+        if profile is not None:
+            preference = await self.checkin_store.find_user_preference(user_id)
             unlocked = await self.checkin_store.list_achievements(user_id)
-            theme = get_checkin_theme(preference.current_theme_id)
-            selected_title = (
-                str(ACHIEVEMENTS[preference.selected_title_id]["title"])
-                if preference.selected_title_id in ACHIEVEMENTS
-                else ""
-            )
-            level = affection_level(profile.affection)
-            payload = {
-                "status": "ok",
-                "enabled": True,
-                "profile_exists": True,
-                "signed_today": profile.last_checkin_date == today,
-                "total_days": profile.total_days,
-                "streak_days": profile.streak_days,
-                "coins": profile.coins,
-                "affection": round(float(profile.affection), 2),
-                "relationship_level": level["name"],
-                "current_theme": theme.name,
-                "current_title": selected_title,
-                "achievements_unlocked": len(unlocked),
-                "achievements_total": len(ACHIEVEMENTS),
-                "birthday": preference.birthday_label or "",
-                "boost_status": boost_status_text(profile, today),
-            }
-        if quota_text:
-            payload["omnidraw_quota"] = quota_text
-        return payload
+        theme = get_checkin_theme(
+            preference.current_theme_id if preference else DEFAULT_CHECKIN_THEME_ID
+        )
+        selected_title = (
+            str(ACHIEVEMENTS[preference.selected_title_id]["title"])
+            if preference and preference.selected_title_id in ACHIEVEMENTS
+            else ""
+        )
+        return {
+            "status": "ok",
+            "enabled": True,
+            "profile_exists": profile is not None,
+            **checkin_summary(profile, today),
+            "affection": round(float(profile.affection), 2) if profile else 0.0,
+            "current_theme": theme.name,
+            "current_title": selected_title,
+            "achievements_unlocked": len(unlocked),
+            "achievements_total": len(ACHIEVEMENTS),
+            "birthday": preference.birthday_label if preference else "",
+            "boost_status": boost_status_text(profile, today) if profile else "未开启",
+        }
 
     async def _get_checkin_ranking_payload(
         self,
@@ -99,15 +153,9 @@ class CheckinQueryMixin:
         limit: int = 10,
     ) -> dict:
         """只读返回当前群的签到排行结构化数据。"""
-        enabled, reason = await checkin_enabled_for_event(self, event)
-        if not enabled:
-            return {"status": "disabled", "enabled": False, "message": reason}
-        if self.checkin_store is None:
-            return {
-                "status": "unavailable",
-                "enabled": True,
-                "message": "签到数据尚未初始化，请稍后再试",
-            }
+        error = await self._checkin_query_error(event)
+        if error:
+            return error
         group_id, group_name, _platform = self._event_group_context(event)
         if not group_id:
             return {
@@ -155,21 +203,18 @@ class CheckinQueryMixin:
             "self_rank": int(own["rank"]) if own is not None else None,
         }
 
-    async def _get_shop_catalog_payload(self, event: AstrMessageEvent) -> dict:
-        """只读返回签到商店目录、主题拥有状态及万象画卷额度信息。"""
-        enabled, reason = await checkin_enabled_for_event(self, event)
-        if not enabled:
-            return {"status": "disabled", "enabled": False, "message": reason}
-        if self.checkin_store is None:
-            return {
-                "status": "unavailable",
-                "enabled": True,
-                "message": "签到数据尚未初始化，请稍后再试",
-            }
-        user_id = str(event.get_sender_id() or "")
+    def _shop_catalog(self) -> tuple[int, int, tuple[CheckinShopItem, ...]]:
         refresh_cost = self._cfg_int("checkin_background_refresh_cost", 100, 0, 300)
         theme_cost = self._cfg_int("checkin_theme_cost", 1500, 0, 5000)
-        quota_item = self._omnidraw_quota_item()
+        return refresh_cost, theme_cost, build_checkin_shop_items(refresh_cost, theme_cost)
+
+    async def _get_shop_catalog_payload(self, event: AstrMessageEvent) -> dict:
+        """只读返回签到商店目录及主题拥有状态。"""
+        error = await self._checkin_query_error(event)
+        if error:
+            return error
+        user_id = str(event.get_sender_id() or "")
+        refresh_cost, theme_cost, catalog = self._shop_catalog()
         items = [
             {
                 "item_id": item.item_id,
@@ -178,13 +223,14 @@ class CheckinQueryMixin:
                 "command": item.command,
                 "price": item.price,
             }
-            for item in build_checkin_shop_items(refresh_cost, theme_cost, quota_item)
+            for item in catalog
         ]
         owned: set[str] = set()
         current_theme_id = DEFAULT_CHECKIN_THEME_ID
-        if user_id and await self.checkin_store.find_profile(user_id) is not None:
-            preference = await self.checkin_store.get_user_preference(user_id)
-            current_theme_id = preference.current_theme_id
+        if user_id:
+            preference = await self.checkin_store.find_user_preference(user_id)
+            if preference:
+                current_theme_id = get_checkin_theme(preference.current_theme_id).theme_id
             owned = set(await self.checkin_store.list_owned_theme_ids(user_id))
         themes = [
             {
@@ -200,27 +246,6 @@ class CheckinQueryMixin:
             for theme in CHECKIN_THEMES.values()
             if theme.enabled
         ]
-        omnidraw = None
-        if quota_item is not None:
-            daily_max = self._cfg_int("checkin_omnidraw_quota_daily_max", 10, 0, 30)
-            purchased_today = 0
-            if user_id and hasattr(
-                self.checkin_store, "get_omnidraw_quota_purchased_today"
-            ):
-                purchased_today = (
-                    await self.checkin_store.get_omnidraw_quota_purchased_today(
-                        user_id=user_id, date_key=CheckinStore.today_key()
-                    )
-                )
-            omnidraw = {
-                "unit_price": quota_item.price,
-                "default_count": self._cfg_int("checkin_omnidraw_quota_default", 1, 1, 50),
-                "daily_max": daily_max,
-                "purchased_today": purchased_today,
-                "remaining_purchasable_today": (
-                    None if daily_max <= 0 else max(0, daily_max - purchased_today)
-                ),
-            }
         return {
             "status": "ok",
             "enabled": True,
@@ -228,6 +253,5 @@ class CheckinQueryMixin:
             "theme_cost": theme_cost,
             "items": items,
             "themes": themes,
-            "omnidraw": omnidraw,
             "guidance": "仅展示商店目录与价格；如需购买、切换主题或刷新背景，请引导用户发送对应指令。",
         }

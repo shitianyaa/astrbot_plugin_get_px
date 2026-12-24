@@ -13,29 +13,6 @@ CHECKIN_ARTWORK_ASPECT_PARAM = (
 )
 
 
-def parse_aspect_ratio(value: object) -> float:
-    raw = str(value or "").strip().lower()
-    if not raw:
-        return 0.0
-
-    normalized = (
-        raw.replace("：", ":").replace("／", "/").replace("×", "x").replace(" ", "")
-    )
-    for separator in (":", "/", "x"):
-        if separator not in normalized:
-            continue
-        parts = normalized.split(separator)
-        if len(parts) != 2:
-            return 0.0
-        return _ratio_from_numbers(parts[0], parts[1])
-
-    try:
-        ratio = float(normalized)
-    except (TypeError, ValueError):
-        return 0.0
-    return ratio if ratio > 0 else 0.0
-
-
 def filter_illusts_by_aspect_ratio(
     illusts: list[dict],
     target_ratio: float,
@@ -83,17 +60,6 @@ def illust_dimensions(illust: dict) -> tuple[int, int]:
             return width, height
 
     return 0, 0
-
-
-def _ratio_from_numbers(width_text: str, height_text: str) -> float:
-    try:
-        width = float(width_text)
-        height = float(height_text)
-    except (TypeError, ValueError):
-        return 0.0
-    if width <= 0 or height <= 0:
-        return 0.0
-    return width / height
 
 
 def _positive_int(value: object) -> int:

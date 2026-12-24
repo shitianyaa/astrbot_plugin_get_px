@@ -50,10 +50,9 @@ from .checkin.cache import CheckinCardCache
 from .checkin.commands import CheckinCommandMixin
 from .checkin.greeting import CheckinGreetingGenerator
 from .checkin.holiday import HolidayCalendar
-from .checkin.omnidraw_bridge import OmnidrawBridge
 from .checkin.queries import CheckinQueryMixin
 from .checkin.shop import CheckinShopMixin
-from .pixiv import DeliveryMixin, FiltersMixin, SearchMixin
+from .pixiv import FiltersMixin, SearchMixin
 from .pixiv.client import PixivClient
 from .pixiv.commands import PixivCommandMixin
 from .pixiv.constants import MAX_IMAGE_COUNT
@@ -94,7 +93,6 @@ class GetPxPlugin(
     CheckinArtworkMixin,
     PixivCommandMixin,
     SearchMixin,
-    DeliveryMixin,
     FiltersMixin,
     Star,
 ):
@@ -188,11 +186,6 @@ class GetPxPlugin(
             f"backup_file={Path(convergence['backup_path']).name if convergence['backup_path'] else '-'}"
         )
         self.checkin_cache = CheckinCardCache(self.data_dir / "checkin_card_cache")
-        self._omnidraw_hint_logged = False
-        if self._cfg_bool("checkin_omnidraw_link_enabled", False):
-            self._omnidraw_bridge = OmnidrawBridge(self.context)
-            self._omnidraw_bridge.log_coexistence_hint()
-            self._omnidraw_hint_logged = True
         await asyncio.to_thread(self.checkin_cache.cleanup_expired, force=True)
         self.holiday_calendar = HolidayCalendar(
             self.data_dir,
@@ -255,35 +248,6 @@ class GetPxPlugin(
                 request_timeout=self._cfg_float("request_timeout", 30.0, 5.0, 120.0),
             )
         logger.info(f"{LOG_PREFIX} 图片源初始化完成: available_sources=lolicon,pixiv")
-
-    def _web_api(self) -> PluginWebApi:
-        service = getattr(self, "plugin_web_api", None)
-        if service is None:
-            service = PluginWebApi(
-                self,
-                plugin_name=PLUGIN_NAME,
-                log_prefix=LOG_PREFIX,
-                internal_error_message=WEB_INTERNAL_ERROR_MESSAGE,
-            )
-        return service
-
-    def _web_internal_error(self, action: str, exc: Exception):
-        return self._web_api().internal_error(action, exc)
-
-    async def _web_checkin_import(self):
-        return await self._web_api().checkin_import()
-
-    # 部分旧宿主没有插件加载事件；仅跳过联动提示，不阻断配置迁移和签到。
-    if hasattr(filter, "on_plugin_loaded"):
-        @filter.on_plugin_loaded()
-        async def on_plugin_loaded(self, metadata) -> None:
-            """插件按字母序加载，本插件早于万象画卷初始化；待其加载完成后再补一次共存提示。"""
-            if getattr(metadata, "name", "") != "astrbot_plugin_omnidraw":
-                return
-            bridge = getattr(self, "_omnidraw_bridge", None)
-            if bridge is None:
-                return
-            await asyncio.to_thread(bridge.log_coexistence_hint)
 
     async def terminate(self):
         """插件卸载/停用时清理资源，并让并发调用等待同一清理任务。"""
@@ -545,13 +509,6 @@ class GetPxPlugin(
         async for result in self._handle_buy_checkin_boost(event, days):
             yield result
 
-    @checkin_shop.command("生图")
-    async def cmd_buy_checkin_quota(self, event: AstrMessageEvent, count: str = ""):
-        """购买万象画卷生图额度。"""
-        event.stop_event()
-        async for result in self._handle_buy_checkin_quota(event, count):
-            yield result
-
     @filter.command_group("签到主题")
     def checkin_theme(self):
         """签到主题列表、查看、购买与切换。"""
@@ -697,7 +654,6 @@ class GetPxPlugin(
     _CONFIG_GROUP_KEYS = (
         "pixiv_source",
         "content_dedupe",
-        "checkin_omnidraw",
         "checkin_basic",
         "checkin_shop",
         "runtime",

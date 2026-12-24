@@ -227,7 +227,7 @@ def main() -> int:
         (python, "-m", "json.tool", "_conf_schema.json"),
         *(("node", "--check", module) for module in modules),
         *(("node", "--test", test) for test in js_tests),
-        (python, "-m", "pytest", "-v", "tests"),
+        (python, "-m", "pytest", "-q", "tests"),
     )
     for command in checks:
         _run_check(command)

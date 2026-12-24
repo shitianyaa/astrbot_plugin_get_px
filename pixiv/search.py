@@ -8,9 +8,9 @@ from .constants import AIOCQHTTP_PLATFORM
 from .delivery import log_delivery_error
 from .safety import ContentSafetyPolicy, STRICT_CONTENT_SAFETY_POLICY
 from .search_result import SearchResult
-from .execution import SearchExecution
+from .execution import ImageCharge, SearchExecution
 from .selection import ImageSelection
-from .catalog import CandidateStream
+from .catalog import CandidateStream, source_order
 from .query import ArtworkQuery, QueryError
 from .client import SourceRequest
 
@@ -30,32 +30,29 @@ class SearchMixin:
     def _p_unit_cost(self) -> int:
         return self._cfg_int("p_coin_cost", 20, 0, 200)
 
-    def _p_charging_active(self) -> bool:
-        return (
-            self._p_unit_cost() > 0
-            and self._cfg_bool("checkin_enabled", False)
-            and getattr(self, "checkin_store", None) is not None
-        )
-
-    async def _is_charging_for_event(self, event: AstrMessageEvent) -> bool:
-        """按全局签到开关 + 特别分组会话开关判断本次取图是否扣费。"""
-        if self._p_unit_cost() <= 0 or getattr(self, "checkin_store", None) is None:
-            return False
+    async def _image_charge_for_event(self, event: AstrMessageEvent) -> ImageCharge:
+        cost = self._p_unit_cost()
+        wallet = getattr(self, "checkin_store", None)
+        if cost <= 0:
+            return ImageCharge(0, wallet)
         checker = getattr(self, "_is_checkin_enabled_for_event", None)
         if callable(checker):
             enabled, _ = await checker(event)
-            return enabled
-        return self._cfg_bool("checkin_enabled", False)
+        else:
+            enabled = self._cfg_bool("checkin_enabled", False)
+        return ImageCharge(cost if enabled else 0, wallet)
 
     async def _p_balance_error(
-        self, user_id: str, count: int, *, unit_cost: int | None = None
+        self, user_id: str, count: int, *, charge: ImageCharge | None = None
     ) -> str:
         """返回余额不足提示；余额充足或钱包不可用时返回空串。"""
-        cost = self._p_unit_cost() if unit_cost is None else unit_cost
+        if charge is None:
+            charge = ImageCharge(self._p_unit_cost(), self.checkin_store)
+        cost = charge.unit_cost
         if not user_id or cost <= 0 or count <= 0:
             return ""
         try:
-            profile = await self.checkin_store.get_profile(user_id)
+            profile = await charge.wallet.get_profile(user_id)
         except Exception as exc:
             logger.warning(
                 f"{LOG_PREFIX} /p 金币预检失败，本次免检放行: "
@@ -110,13 +107,7 @@ class SearchMixin:
     ) -> tuple[list[dict], int, str]:
         """按首选图片源顺序取图，请求失败或无结果时尝试另一源。"""
         state = request_state if request_state is not None else SourceRequest()
-        preferred = self._cfg_str("preferred_image_source", "Lolicon").lower()
-        if preferred not in ("lolicon", "pixiv"):
-            logger.warning(f"{LOG_PREFIX} 首选图片源配置无效，使用默认顺序: preferred_source=lolicon")
-            preferred = "lolicon"
-        sources = ("pixiv", "lolicon") if preferred == "pixiv" else ("lolicon", "pixiv")
-        if state.source:
-            sources = (state.source,)
+        sources = source_order(self, state.source)
         if getattr(self, "lolicon_client", None) is None and getattr(self, "client", None) is None:
             self._init_client()
         for source_index, source in enumerate(sources):
@@ -184,7 +175,6 @@ class SearchMixin:
     async def _record_image_usage(
         self,
         event: AstrMessageEvent,
-        source_key: str,
         illust: dict,
         *,
         feature: str,
@@ -192,7 +182,7 @@ class SearchMixin:
         keep_pending: bool = False,
         owner: str = "",
     ) -> None:
-        if self.image_index is None or not source_key:
+        if self.image_index is None:
             return
         illust_id = str(illust.get("id") or "")
         if not illust_id:
@@ -200,7 +190,6 @@ class SearchMixin:
         try:
             await self.image_index.record_usage(
                 scope=self._event_scope(event),
-                source_key=source_key,
                 illust_id=illust_id,
                 feature=feature,
                 user_id=user_id,
@@ -214,17 +203,6 @@ class SearchMixin:
                 phase="record_usage",
                 delivery_status="confirmed",
             )
-
-    async def _handle_search(
-        self,
-        event: AstrMessageEvent,
-        tag: str,
-        count_str: str,
-    ):
-        """命令展示层；图片发送、清理和结算由共享执行完成。"""
-        result = await self._execute_search(event, tag, count_str)
-        if result.message:
-            yield event.plain_result(result.message)
 
     async def _execute_search(
         self,
@@ -247,11 +225,13 @@ class SearchMixin:
             if query is not None and query.mode != "auto"
             else None
         )
+        charge = await self._image_charge_for_event(event)
         execution = SearchExecution(
             self,
             event,
             tag,
             count_str,
+            charge=charge,
             tool=tool,
             result=result,
             selection_deadline=selection_deadline,
@@ -260,12 +240,12 @@ class SearchMixin:
             candidate_stream=candidate_stream,
             rate_limit_checked=rate_limit_checked,
         )
-        if not await self._is_charging_for_event(event):
+        if not charge.charging:
             return await execution.run()
         users = getattr(self, "_paid_image_users", None)
         if users is None:
             users = self._paid_image_users = set()
-        user_id = str(event.get_sender_id() or "")
+        user_id = execution.sender_id
         if user_id in users:
             raise QueryError("busy", "当前已有一笔收费取图正在执行，请稍后另发消息再试。")
         # 检查和登记之间没有 await；标记覆盖余额预检到结算清理完成。

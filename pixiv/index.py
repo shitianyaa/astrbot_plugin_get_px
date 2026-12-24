@@ -14,10 +14,7 @@ from astrbot.api import logger
 
 from . import usage
 from .pagination import validate_continuation
-try:
-    from ..checkin.schema import upgrade_image_index_schema
-except ImportError:  # Direct imports used by the test suite.
-    from checkin.schema import upgrade_image_index_schema
+from ..checkin.schema import upgrade_image_index_schema
 
 
 LOG_PREFIX = "[GetPx]"
@@ -74,7 +71,9 @@ class ImageIndexStore:
             self._last_cleanup_ts = time.monotonic()
         return removed
 
-    async def get_used_illust_ids(self, scope: str, source_key: str, *, feature: str = "normal", ignore_history: bool = False) -> set[str]:
+    async def get_used_illust_ids(
+        self, scope: str, *, feature: str = "normal", ignore_history: bool = False
+    ) -> set[str]:
         async with self._lock:
             return await asyncio.to_thread(
                 usage.used_ids, self._get_conn(), self.today_key(), self.now_iso(), scope, feature, ignore_history
@@ -84,7 +83,6 @@ class ImageIndexStore:
         self,
         *,
         scope: str,
-        source_key: str,
         illust_id: str,
         feature: str,
         user_id: str = "",
@@ -102,7 +100,6 @@ class ImageIndexStore:
                     self._record_usage_sync,
                     date_key,
                     scope,
-                    source_key,
                     illust_id,
                     feature,
                     user_id,
@@ -146,6 +143,10 @@ class ImageIndexStore:
     async def list_blacklist_illusts(self) -> list[dict[str, Any]]:
         async with self._lock:
             return await asyncio.to_thread(self._list_blacklist_illusts_sync)
+
+    async def get_blacklist_illust(self, illust_id: str) -> dict[str, Any] | None:
+        async with self._lock:
+            return await asyncio.to_thread(self._get_blacklist_illust_sync, illust_id)
 
     async def get_blacklist_thumbnail_paths(
         self, illust_ids: Iterable[str]
@@ -212,7 +213,6 @@ class ImageIndexStore:
         self,
         *,
         scope: str,
-        source_key: str,
         illust_id: str,
         feature: str,
         user_id: str = "",
@@ -230,7 +230,6 @@ class ImageIndexStore:
                     self._claim_usage_sync,
                     date_key,
                     scope,
-                    source_key,
                     illust_id,
                     feature,
                     user_id,
@@ -250,7 +249,6 @@ class ImageIndexStore:
         self,
         *,
         scope: str,
-        source_key: str,
         illust_id: str,
         feature: str,
         owner: str = "",
@@ -265,7 +263,6 @@ class ImageIndexStore:
                     self._release_usage_sync,
                     date_key,
                     scope,
-                    source_key,
                     illust_id,
                     feature,
                     owner,
@@ -579,7 +576,7 @@ class ImageIndexStore:
         conn.commit()
         return cursor.rowcount > 0
 
-    def _remove_blacklist_illust_sync(self, illust_id: str) -> dict[str, Any] | None:
+    def _get_blacklist_illust_sync(self, illust_id: str) -> dict[str, Any] | None:
         conn = self._get_conn()
         row = conn.execute(
             """
@@ -590,9 +587,13 @@ class ImageIndexStore:
             """,
             (illust_id,),
         ).fetchone()
-        if row is None:
+        return dict(row) if row is not None else None
+
+    def _remove_blacklist_illust_sync(self, illust_id: str) -> dict[str, Any] | None:
+        record = self._get_blacklist_illust_sync(illust_id)
+        if record is None:
             return None
-        record = dict(row)
+        conn = self._get_conn()
         conn.execute("DELETE FROM image_blacklist WHERE illust_id = ?", (illust_id,))
         conn.commit()
         thumb_id = str(record.get("thumb_id") or "")
@@ -622,26 +623,14 @@ class ImageIndexStore:
             ids.append(item)
         return ids
 
-    def _record_usage_sync(self, date_key, scope, source_key, illust_id, feature, user_id, sent_at, keep_pending=False, owner=""):
+    def _record_usage_sync(self, date_key, scope, illust_id, feature, user_id, sent_at, keep_pending=False, owner=""):
         self._maybe_cleanup_old_days_sync(date_key)
         usage.record(self._get_conn(), date_key, scope, illust_id, feature, user_id, sent_at, keep_pending, owner)
 
-    def _claim_usage_sync(self, date_key, scope, source_key, illust_id, feature, user_id, sent_at, ignore_history=False, owner=""):
+    def _claim_usage_sync(self, date_key, scope, illust_id, feature, user_id, sent_at, ignore_history=False, owner=""):
         self._maybe_cleanup_old_days_sync(date_key)
         return usage.claim(self._get_conn(), date_key, scope, illust_id, feature, user_id, sent_at, ignore_history, owner)
 
-    def _release_usage_sync(self, date_key, scope, source_key, illust_id, feature, owner=""):
+    def _release_usage_sync(self, date_key, scope, illust_id, feature, owner=""):
         self._maybe_cleanup_old_days_sync(date_key)
         usage.release(self._get_conn(), date_key, scope, illust_id, feature, owner)
-
-
-def ordered_by_unused(illusts: Iterable[dict], used_ids: set[str]) -> list[dict]:
-    fresh: list[dict] = []
-    repeated: list[dict] = []
-    for illust in illusts:
-        illust_id = usage.usage_id(illust.get("id", ""))
-        if illust_id and illust_id in used_ids:
-            repeated.append(illust)
-        else:
-            fresh.append(illust)
-    return fresh + repeated

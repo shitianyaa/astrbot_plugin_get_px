@@ -8,7 +8,7 @@ from astrbot.api import logger
 from astrbot.api.all import Image, Plain
 from astrbot.api.event import AstrMessageEvent
 
-from .models import ACHIEVEMENTS, CheckinProfile, CheckinRecord
+from .models import ACHIEVEMENTS, CheckinProfile, CheckinRecord, CheckinResult
 from .quality import CHECKIN_JPEG_QUALITY, get_checkin_render_tier
 from .birthday import birthday_matches, parse_qq_birthday
 from .card import BackgroundEncodingError, CardBackground, build_checkin_card_data
@@ -16,12 +16,8 @@ from .content import CheckinContent, resolve_checkin_content
 from .greeting import DEFAULT_CHECKIN_GREETING_PROMPT
 from .themes import get_checkin_theme
 
-try:
-    from ..pixiv.delivery import DeliveryNotSubmitted, DeliveryStatus, send_once
-    from ..pixiv.downloader import cleanup
-except ImportError:  # Direct imports used by the test suite.
-    from pixiv.delivery import DeliveryNotSubmitted, DeliveryStatus, send_once
-    from pixiv.downloader import cleanup
+from ..pixiv.delivery import DeliveryNotSubmitted, DeliveryStatus, send_once
+from ..pixiv.downloader import cleanup
 
 
 LOG_PREFIX = "[GetPx]"
@@ -49,6 +45,65 @@ async def checkin_enabled_for_event(plugin, event: AstrMessageEvent) -> tuple[bo
         except ValueError:
             pass
     return True, ""
+
+
+def exclude_checkin_message(plugin, event: AstrMessageEvent, delivery_meta: dict) -> None:
+    """排除签到卡引用，辅助记录失败不能改变已提交的送达结果。"""
+    recent = getattr(plugin, "recent_artworks", None)
+    message_id = delivery_meta.get("message_id")
+    if recent is None or not message_id:
+        return
+    try:
+        recent.record_excluded_message(
+            str(getattr(event, "unified_msg_origin", "") or ""), message_id
+        )
+    except Exception as exc:
+        logger.warning(f"{LOG_PREFIX} 签到消息排除记录失败: error_type={type(exc).__name__}")
+
+
+@dataclass(frozen=True)
+class CheckinOutcome:
+    """命令只转发未提交的文本，工具直接读取业务和送达状态。"""
+
+    status: str
+    message: str
+    delivery_status: DeliveryStatus | None = None
+    profile: CheckinProfile | None = None
+
+    @classmethod
+    def submitted(cls, status: DeliveryStatus, profile: CheckinProfile) -> CheckinOutcome:
+        if status in (DeliveryStatus.UNKNOWN, DeliveryStatus.TIMED_OUT):
+            return cls(
+                "delivery_unknown",
+                "签到记录已保存，但签到卡送达结果未确认，请勿重复调用。",
+                status,
+                profile,
+            )
+        message = (
+            "已完成每日签到流程并发送签到卡。"
+            if status is DeliveryStatus.CONFIRMED
+            else "已完成每日签到流程，签到卡已提交发送。"
+        )
+        return cls("ok", message, status, profile)
+
+
+@dataclass
+class _CheckinCard:
+    """一次渲染持有的资源，提交后保留背景及占用。"""
+
+    record: CheckinRecord
+    profile: CheckinProfile
+    bot_name: str
+    user_title: str
+    preferred_tier: str
+    safety_identity: dict
+    background: CardBackground | None = None
+    path: Path | None = None
+    actual_tier: str = ""
+    claim_held: bool = False
+    background_persisted: bool = False
+    cache_hit: bool = False
+    stage: str = "background_selection"
 
 
 class CheckinApplicationMixin:
@@ -95,437 +150,338 @@ class CheckinApplicationMixin:
             platform = ""
         return group_id, group_name or group_id, platform
 
-    def _checkin_background_claims_enabled(self) -> bool:
-        image_index = getattr(self, "image_index", None)
-        if image_index is None:
-            return False
-        return True
-
     async def _handle_checkin(
-        self,
-        event: AstrMessageEvent,
-        *,
-        silent_when_disabled: bool = False,
-        _flow_locked: bool = False,
+        self, event: AstrMessageEvent, *, silent_when_disabled: bool = False
     ):
-        """Create or resend today's persisted check-in card."""
-        enabled, reason = await checkin_enabled_for_event(self, event)
-        if not enabled:
-            if not silent_when_disabled:
-                yield event.plain_result(reason)
+        outcome = await self._run_checkin(event)
+        if outcome.status == "disabled" and silent_when_disabled:
             return
-        if self.checkin_store is None:
-            yield event.plain_result("签到数据尚未初始化，请稍后再试")
-            return
+        if outcome.delivery_status is None:
+            yield event.plain_result(outcome.message)
 
+    async def _run_checkin(self, event: AstrMessageEvent) -> CheckinOutcome:
         user_id = str(event.get_sender_id() or "")
-        if not user_id:
-            yield event.plain_result("无法识别用户 ID，暂时不能签到")
-            return
-        username = self._event_username(event, user_id)
+        async with self._checkin_flow_lock(user_id):
+            enabled, reason = await checkin_enabled_for_event(self, event)
+            if not enabled:
+                return CheckinOutcome("disabled", reason)
+            if self.checkin_store is None:
+                return CheckinOutcome("error", "签到数据尚未初始化，请稍后再试")
+            if not user_id:
+                return CheckinOutcome("error", "无法识别用户 ID，暂时不能签到")
+            return await self._run_checkin_locked(event, user_id)
+
+    async def _run_checkin_locked(
+        self, event: AstrMessageEvent, user_id: str
+    ) -> CheckinOutcome:
         bot_name = self._cfg_str("checkin_bot_name", "neko") or "neko"
-        group_id, group_name, platform = self._event_group_context(event)
-
-        if not _flow_locked:
-            lock_key = user_id
-            lock = self._checkin_flow_lock(lock_key)
-            async with lock:
-                outputs = [
-                    item
-                    async for item in self._handle_checkin(
-                        event,
-                        silent_when_disabled=silent_when_disabled,
-                        _flow_locked=True,
-                    )
-                ]
-            for output in outputs:
-                yield output
-            return
-
         try:
-            theme = get_checkin_theme("default")
-            get_preference = getattr(self.checkin_store, "get_user_preference", None)
-            if callable(get_preference):
-                preference = await get_preference(user_id)
-                theme = get_checkin_theme(
-                    getattr(preference, "current_theme_id", "default")
-                )
-            result = await self.checkin_store.checkin(
-                user_id=user_id,
-                username=username,
-                bot_name=bot_name,
-                theme_id=theme.theme_id,
-                template_version=theme.template_version,
-                group_id=group_id,
-                group_name=group_name,
-                platform=platform,
-                reward_settings=self._checkin_reward_settings(),
-            )
-        except Exception as e:
+            result = await self._settle_checkin(event, user_id, bot_name)
+        except Exception as exc:
             logger.error(
                 f"{LOG_PREFIX} 签到写入失败: stage=checkin "
-                f"error_type={type(e).__name__}"
+                f"error_type={type(exc).__name__}"
             )
-            yield event.plain_result("签到失败，请稍后再试")
-            return
+            return CheckinOutcome("error", "签到失败，请稍后再试")
 
-        record = result.record
-        if record is None:
-            yield event.plain_result(self._format_checkin_plain_text(result))
-            return
+        def notice() -> CheckinOutcome:
+            return CheckinOutcome(
+                "completed_with_notice",
+                self._format_checkin_plain_text(result),
+                profile=result.profile,
+            )
 
+        if result.record is None:
+            return notice()
+        card = None
+        stage = "local_content"
         try:
             record = await self._prepare_checkin_record_content(
-                event,
-                record,
-                allow_ai=not result.duplicate,
+                event, result.record, allow_ai=not result.duplicate
             )
             result = replace(result, record=record)
-        except Exception as e:
-            logger.warning(
-                f"{LOG_PREFIX} 签到内容持久化失败，回退纯文字: "
-                f"stage=local_content error_type={type(e).__name__}"
-            )
-            yield event.plain_result(self._format_checkin_plain_text(result))
-            return
+            cache = getattr(self, "checkin_cache", None)
+            if cache is None:
+                logger.warning(f"{LOG_PREFIX} 签到卡回退纯文字: reason=cache_unavailable")
+                return notice()
 
-        cache = getattr(self, "checkin_cache", None)
-        if cache is None:
-            logger.warning(
-                f"{LOG_PREFIX} 签到卡回退纯文字: reason=cache_unavailable"
-            )
-            yield event.plain_result(self._format_checkin_plain_text(result))
-            return
-
-        background: CardBackground | None = None
-        card_path: Path | None = None
-        cached_path: Path | None = None
-        claim_held = False
-        background_persisted = False
-        profile_snapshot = self._checkin_profile_from_record(record)
-        user_title = await self._get_checkin_user_title(record.user_id)
-        preferred_tier = (
-            self._record_checkin_render_tier(record)
-            if result.duplicate
-            else self._configured_checkin_render_tier()
-        )
-        stage = "background_selection"
-        cache_hit = False
-        try:
+            stage = "background_selection"
             policy = await self._content_safety_policy(event)
-            safety_identity = policy.cache_identity()
-            if result.duplicate:
-                background = self._checkin_background_from_record(record)
-                variant_key = self._checkin_card_cache_key(
-                    event, profile=profile_snapshot, record=record,
-                    background=background, bot_name=bot_name, user_title=user_title,
-                    render_tier=preferred_tier, safety_identity=safety_identity,
-                )
-                background = (
-                    await asyncio.to_thread(cache.get_background, record.date_key, variant_key)
-                    or background
-                )
-            else:
-                background = await self._prepare_checkin_background(
-                    event,
-                    record,
-                    render_tier=preferred_tier,
-                    policy=policy,
-                )
-                claim_held = bool(
-                    background is not None
-                    and background.mode == "pixiv_daily"
-                    and background.illust_id
-                    and self._checkin_background_claims_enabled()
-                )
-
-            stage = "cache_lookup"
-            cached_path, actual_tier = await self._get_cached_checkin_card(
-                event,
-                cache=cache,
-                profile=profile_snapshot,
+            card = _CheckinCard(
                 record=record,
-                background=background,
+                profile=self._checkin_profile_from_record(record),
                 bot_name=bot_name,
-                user_title=user_title,
-                preferred_tier=preferred_tier,
-                policy=policy,
-                safety_identity=safety_identity,
+                user_title=await self._get_checkin_user_title(user_id),
+                preferred_tier=(
+                    self._record_checkin_render_tier(record)
+                    if result.duplicate
+                    else self._configured_checkin_render_tier()
+                ),
+                safety_identity=policy.cache_identity(),
             )
-            cache_hit = cached_path is not None
-            if cached_path is None and result.duplicate:
-                stage = "background_restore"
-                background = await self._restore_checkin_background(
-                    event, record, policy=policy
-                )
-                if background.mode != "pixiv_daily" and (
-                    record.background_mode == "pixiv_daily"
-                ):
-                    # 在线背景恢复失败（作品被删、换图、不符规范等）时重新选一张，
-                    # 而不是直接发内置占位图；custom 背景恢复失败保持占位行为。
-                    stage = "background_reselect"
-                    logger.info(
-                        f"{LOG_PREFIX} 签到背景恢复失败，重新选择在线背景: "
-                        f"illust_id={record.background_illust_id} "
-                        f"restored_mode={background.mode}"
-                    )
-                    reselected = await self._prepare_checkin_background(
-                        event,
-                        record,
-                        render_tier=preferred_tier,
-                        policy=policy,
-                    )
-                    if reselected is not None and reselected.mode == "pixiv_daily":
-                        background = reselected
-                        # mode 已由重选分支保证为 pixiv_daily，仅查占用与 illust_id。
-                        claim_held = bool(
-                            background.illust_id
-                            and self._checkin_background_claims_enabled()
-                        )
-                        logger.info(
-                            f"{LOG_PREFIX} 签到背景重选完成: "
-                            f"illust_id={background.illust_id} "
-                            f"source={background.source.partition(':')[0] or 'unknown'} "
-                            f"quality={background.quality}"
-                        )
-                    else:
-                        logger.debug(
-                            f"{LOG_PREFIX} 签到背景重选失败，使用占位图: "
-                            f"reselected_mode={getattr(reselected, 'mode', 'none')}"
-                        )
-            if cached_path is None:
-                stage = "card_render"
-                for background_attempt in range(2):
-                    try:
-                        cached_path, actual_tier = await self._render_checkin_card_with_fallback(
-                            event,
-                            profile=profile_snapshot,
-                            record=record,
-                            background=background,
-                            bot_name=bot_name,
-                            user_title=user_title,
-                            preferred_tier=preferred_tier,
-                            cache=cache,
-                            policy=policy,
-                            safety_identity=safety_identity,
-                        )
-                        break
-                    except BackgroundEncodingError:
-                        if background_attempt:
-                            raise
-                        logger.warning(
-                            f"{LOG_PREFIX} 签到背景无法编码，撤销作品并使用占位图: "
-                            f"reason=background_encoding_failed"
-                        )
-                        if claim_held:
-                            await self._release_checkin_background_claim(event, background)
-                            claim_held = False
-                        if background and background.mode == "pixiv_daily":
-                            cleanup(background.image_path)
-                        background = CardBackground(mode="fallback", source="fallback")
+            await self._prepare_daily_card(event, card, result.duplicate, cache, policy)
+            if card.path:
+                status = await self._deliver_daily_card(event, card, cache)
+                return CheckinOutcome.submitted(status, result.profile)
+        except Exception as exc:
+            logger.warning(
+                f"{LOG_PREFIX} 签到卡回退纯文字: stage={card.stage if card else stage} "
+                f"preferred_tier={card.preferred_tier if card else 'none'} "
+                f"error_type={type(exc).__name__}"
+            )
+        finally:
+            if card:
+                await self._cleanup_daily_card(event, card)
+        return notice()
 
-            if not result.duplicate and background is not None:
-                stage = "background_persist"
-                await self.checkin_store.update_record_background(
-                    user_id=user_id,
-                    date_key=record.date_key,
-                    mode=background.mode,
-                    source=background.source,
-                    illust_id=background.illust_id,
-                    title=background.title,
-                    author=background.author,
-                    quality=background.quality,
+    async def _settle_checkin(
+        self, event: AstrMessageEvent, user_id: str, bot_name: str
+    ) -> CheckinResult:
+        username = self._event_username(event, user_id)
+        group_id, group_name, platform = self._event_group_context(event)
+        theme = get_checkin_theme("default")
+        get_preference = getattr(self.checkin_store, "get_user_preference", None)
+        if callable(get_preference):
+            preference = await get_preference(user_id)
+            theme = get_checkin_theme(
+                getattr(preference, "current_theme_id", "default")
+            )
+        return await self.checkin_store.checkin(
+            user_id=user_id,
+            username=username,
+            bot_name=bot_name,
+            theme_id=theme.theme_id,
+            template_version=theme.template_version,
+            group_id=group_id,
+            group_name=group_name,
+            platform=platform,
+            reward_settings=self._checkin_reward_settings(),
+        )
+
+    def _daily_variant_key(self, event, card: _CheckinCard, tier: str) -> str:
+        return self._checkin_card_cache_key(
+            event, profile=card.profile, record=card.record,
+            background=self._checkin_background_from_record(card.record),
+            bot_name=card.bot_name, user_title=card.user_title,
+            render_tier=tier, safety_identity=card.safety_identity,
+        )
+
+    async def _select_daily_background(self, event, card: _CheckinCard, policy) -> None:
+        selected = await self._prepare_checkin_background(
+            event, card.record, render_tier=card.preferred_tier, policy=policy
+        )
+        if card.background is not None and (
+            selected is None or selected.mode != "pixiv_daily"
+        ):
+            return
+        card.background = selected
+        card.claim_held = bool(
+            selected and selected.mode == "pixiv_daily" and selected.illust_id
+            and getattr(self, "image_index", None) is not None
+        )
+
+    async def _prepare_daily_card(
+        self, event: AstrMessageEvent, card: _CheckinCard, duplicate: bool, cache, policy
+    ) -> None:
+        record = card.record
+        if duplicate:
+            variant = self._daily_variant_key(event, card, card.preferred_tier)
+            card.background = (
+                await asyncio.to_thread(cache.get_background, record.date_key, variant)
+                or self._checkin_background_from_record(record)
+            )
+        else:
+            await self._select_daily_background(event, card, policy)
+
+        card.stage = "cache_lookup"
+        options = dict(
+            cache=cache, profile=card.profile, record=record, bot_name=card.bot_name,
+            user_title=card.user_title, preferred_tier=card.preferred_tier,
+            policy=policy, safety_identity=card.safety_identity,
+        )
+        card.path, card.actual_tier = await self._get_cached_checkin_card(
+            event, background=card.background, **options
+        )
+        card.cache_hit = card.path is not None
+        if not card.cache_hit and duplicate:
+            card.stage = "background_restore"
+            card.background = await self._restore_checkin_background(
+                event, record, policy=policy
+            )
+            if (
+                card.background.mode != "pixiv_daily"
+                and record.background_mode == "pixiv_daily"
+            ):
+                # 仅在线背景恢复失败时重选，保留原始记录用于定位跨群变体。
+                card.stage = "background_reselect"
+                logger.info(
+                    f"{LOG_PREFIX} 签到背景恢复失败，重新选择在线背景: "
+                    f"illust_id={record.background_illust_id} "
+                    f"restored_mode={card.background.mode}"
                 )
-                background_persisted = True
-                record = replace(
-                    record,
-                    background_mode=background.mode,
-                    background_source=background.source,
-                    background_illust_id=background.illust_id,
-                    background_title=background.title,
-                    background_author=background.author,
-                    background_quality=background.quality,
+                await self._select_daily_background(event, card, policy)
+
+        if not card.cache_hit:
+            card.stage = "card_render"
+            try:
+                card.path, card.actual_tier = await self._render_checkin_card_with_fallback(
+                    event, background=card.background, **options
                 )
-            if not result.duplicate:
-                stage = "render_tier_persist"
-                record = await self._persist_checkin_render_tier(record, actual_tier)
-            result = replace(result, record=record)
-            card_path = cached_path
-            if card_path:
-                content = [Image.fromFileSystem(str(card_path))]
-                if background and background.pixiv_caption:
-                    content.append(Plain(background.pixiv_caption))
-                if not result.duplicate:
-                    quota_line = await self._grant_checkin_omnidraw_quota(
-                        event, user_id
-                    )
-                    if quota_line:
-                        content.append(Plain(quota_line))
-                stage = "card_send"
-                submission_cancelled = None
-                delivery_meta: dict = {}
+            except BackgroundEncodingError:
+                logger.warning(
+                    f"{LOG_PREFIX} 签到背景无法编码，撤销作品并使用占位图: "
+                    f"reason=background_encoding_failed"
+                )
+                if card.claim_held:
+                    await self._release_checkin_background_claim(event, card.background)
+                    card.claim_held = False
+                if card.background and card.background.mode == "pixiv_daily":
+                    cleanup(card.background.image_path)
+                card.background = CardBackground(mode="fallback", source="fallback")
+                card.path, card.actual_tier = await self._render_checkin_card_with_fallback(
+                    event, background=card.background, **options
+                )
+
+        if duplicate:
+            return
+        background = card.background
+        if background is not None:
+            card.stage = "background_persist"
+            await self.checkin_store.update_record_background(
+                user_id=record.user_id,
+                date_key=record.date_key,
+                mode=background.mode,
+                source=background.source,
+                illust_id=background.illust_id,
+                title=background.title,
+                author=background.author,
+                quality=background.quality,
+            )
+            card.background_persisted = True
+            record = replace(
+                record,
+                background_mode=background.mode,
+                background_source=background.source,
+                background_illust_id=background.illust_id,
+                background_title=background.title,
+                background_author=background.author,
+                background_quality=background.quality,
+            )
+        card.stage = "render_tier_persist"
+        card.record = await self._persist_checkin_render_tier(record, card.actual_tier)
+
+    async def _deliver_daily_card(
+        self, event: AstrMessageEvent, card: _CheckinCard, cache
+    ) -> DeliveryStatus:
+        background = card.background
+        content = [Image.fromFileSystem(str(card.path))]
+        if background and background.pixiv_caption:
+            content.append(Plain(background.pixiv_caption))
+        card.stage = "card_send"
+        submission_cancelled = None
+        delivery_meta: dict = {}
+        try:
+            delivery_status = await send_once(
+                event,
+                content,
+                context="feature=checkin",
+                plugin=self,
+                delivery_meta=delivery_meta,
+            )
+        except DeliveryNotSubmitted:
+            raise
+        except asyncio.CancelledError as exc:
+            # 保留派生背景摘要后再传播取消，重选卡片也可按原背景复用。
+            submission_cancelled = exc
+            delivery_status = DeliveryStatus.UNKNOWN
+        if delivery_status is DeliveryStatus.FAILED:
+            raise RuntimeError("签到卡尚未提交")
+        # 提交后即使辅助记录写入失败，也不撤销背景或补发文本。
+        card.claim_held = False
+        exclude_checkin_message(self, event, delivery_meta)
+        if not card.cache_hit:
+            try:
+                key = self._daily_variant_key(
+                    event, card, self._record_checkin_render_tier(card.record)
+                )
+                await asyncio.to_thread(
+                    cache.store_background, card.record.date_key, key, background
+                )
+            except Exception as exc:
+                logger.warning(
+                    f"{LOG_PREFIX} 签到背景缓存写入失败: error_type={type(exc).__name__}"
+                )
+        if delivery_status is DeliveryStatus.UNKNOWN:
+            logger.warning(f"{LOG_PREFIX} 签到卡送达未知，保留背景与缓存: delivery_status=unknown retry=no")
+            if submission_cancelled is not None:
+                raise submission_cancelled
+            return delivery_status
+        try:
+            card.stage = "usage_record"
+            await self._record_checkin_background(event, background)
+        except asyncio.CancelledError:
+            logger.warning(
+                f"{LOG_PREFIX} 签到背景使用记录被取消，保留已发送图片占用"
+            )
+            raise
+        except Exception as exc:
+            logger.warning(
+                f"{LOG_PREFIX} 签到背景使用记录失败，保留已发送图片占用: "
+                f"error_type={type(exc).__name__}"
+            )
+        logger.info(
+            f"{LOG_PREFIX} 签到卡发送完成: tier={card.actual_tier} "
+            f"cache_hit={'yes' if card.cache_hit else 'no'} "
+            f"delivery_status={delivery_status.value} "
+            f"background_mode={getattr(background, 'mode', 'none')}"
+        )
+        return delivery_status
+
+    async def _cleanup_daily_card(self, event, card: _CheckinCard) -> None:
+        background = card.background
+        try:
+            if not card.claim_held:
+                return
+            if card.background_persisted:
                 try:
-                    delivery_status = await send_once(
-                        event,
-                        content,
-                        context="feature=checkin",
-                        plugin=self,
-                        delivery_meta=delivery_meta,
+                    await self.checkin_store.update_record_background(
+                        user_id=card.record.user_id,
+                        date_key=card.record.date_key,
+                        mode="fallback",
+                        source="fallback",
+                        illust_id="",
+                        title="",
+                        author="",
+                        quality="",
                     )
-                except DeliveryNotSubmitted:
-                    raise
-                except asyncio.CancelledError as exc:
-                    # 保留派生背景摘要后再传播取消，重选卡片也可按原背景复用。
-                    submission_cancelled = exc
-                    delivery_status = DeliveryStatus.UNKNOWN
-                if delivery_status is DeliveryStatus.FAILED:
-                    raise RuntimeError("签到卡尚未提交")
-                set_extra = getattr(event, "set_extra", None)
-                if callable(set_extra):
-                    set_extra("get_px_checkin_delivery", delivery_status.value)
-                recent = getattr(self, "recent_artworks", None)
-                if recent is not None and delivery_meta.get("message_id"):
-                    recent.record_excluded_message(
-                        str(getattr(event, "unified_msg_origin", "") or ""),
-                        delivery_meta["message_id"],
+                    logger.debug(
+                        f"{LOG_PREFIX} 未发送签到背景持久化已撤销"
                     )
-                # 正常返回、超时或送达未知均不能撤销已提交背景。
-                claim_held = False
-                if not cache_hit:
-                    try:
-                        # 用当天基础记录定位变体；跨群重选不覆盖基础背景。
-                        variant_key = self._checkin_card_cache_key(
-                            event, profile=profile_snapshot, record=record,
-                            background=self._checkin_background_from_record(record),
-                            bot_name=bot_name, user_title=user_title,
-                            render_tier=self._record_checkin_render_tier(record),
-                            safety_identity=safety_identity,
-                        )
-                        await asyncio.to_thread(
-                            cache.store_background, record.date_key, variant_key, background
-                        )
-                    except Exception as exc:
-                        logger.warning(
-                            f"{LOG_PREFIX} 签到背景缓存写入失败: error_type={type(exc).__name__}"
-                        )
-                if delivery_status is DeliveryStatus.UNKNOWN:
-                    logger.warning(f"{LOG_PREFIX} 签到卡送达未知，保留背景与缓存: delivery_status=unknown retry=no")
-                    if submission_cancelled is not None:
-                        raise submission_cancelled
-                    return
-                try:
-                    stage = "usage_record"
-                    await self._record_checkin_background(event, background)
                 except asyncio.CancelledError:
                     logger.warning(
-                        f"{LOG_PREFIX} 签到背景使用记录被取消，保留已发送图片占用"
+                        f"{LOG_PREFIX} 未发送签到背景撤销被取消，"
+                        f"保留去重占用"
                     )
                     raise
                 except Exception as exc:
                     logger.warning(
-                        f"{LOG_PREFIX} 签到背景使用记录失败，保留已发送图片占用: "
+                        f"{LOG_PREFIX} 未发送签到背景撤销失败，"
+                        f"保留去重占用: "
                         f"error_type={type(exc).__name__}"
                     )
-                logger.info(
-                    f"{LOG_PREFIX} 签到卡发送完成: tier={actual_tier} "
-                    f"cache_hit={'yes' if cache_hit else 'no'} "
-                    f"delivery_status={delivery_status.value} "
-                    f"background_mode={getattr(background, 'mode', 'none')}"
-                )
-                return
-        except Exception as e:
-            card_path = None
-            logger.warning(
-                f"{LOG_PREFIX} 签到卡回退纯文字: stage={stage} "
-                f"preferred_tier={preferred_tier} "
-                f"error_type={type(e).__name__}"
-            )
+                    return
+            if card.path is not None:
+                try:
+                    Path(card.path).unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning(
+                        f"{LOG_PREFIX} 未发送签到卡缓存清理失败: "
+                        f"error_type={type(exc).__name__}"
+                    )
+            await self._release_checkin_background_claim(event, background)
         finally:
-            try:
-                if claim_held and self._checkin_background_claims_enabled():
-                    can_release_claim = True
-                    if background_persisted:
-                        try:
-                            await self.checkin_store.update_record_background(
-                                user_id=user_id,
-                                date_key=record.date_key,
-                                mode="fallback",
-                                source="fallback",
-                                illust_id="",
-                                title="",
-                                author="",
-                                quality="",
-                            )
-                            logger.debug(
-                                f"{LOG_PREFIX} 未发送签到背景持久化已撤销"
-                            )
-                        except asyncio.CancelledError:
-                            logger.warning(
-                                f"{LOG_PREFIX} 未发送签到背景撤销被取消，"
-                                f"保留去重占用"
-                            )
-                            raise
-                        except Exception as exc:
-                            can_release_claim = False
-                            logger.warning(
-                                f"{LOG_PREFIX} 未发送签到背景撤销失败，"
-                                f"保留去重占用: "
-                                f"error_type={type(exc).__name__}"
-                            )
-                    if can_release_claim:
-                        if cached_path is not None:
-                            try:
-                                Path(cached_path).unlink(missing_ok=True)
-                            except OSError as exc:
-                                logger.warning(
-                                    f"{LOG_PREFIX} 未发送签到卡缓存清理失败: "
-                                    f"error_type={type(exc).__name__}"
-                                )
-                        await self._release_checkin_background_claim(
-                            event, background
-                        )
-                        claim_held = False
-            finally:
-                if (
-                    background
-                    and background.image_path
-                    and background.mode == "pixiv_daily"
-                ):
-                    cleanup(background.image_path)
-                    if not Path(background.image_path).exists():
-                        logger.debug(
-                            f"{LOG_PREFIX} 签到背景临时文件清理完成: "
-                            f"mode=pixiv_daily"
-                        )
-        yield event.plain_result(self._format_checkin_plain_text(result))
-
-    async def _grant_checkin_omnidraw_quota(
-        self, event: AstrMessageEvent, user_id: str
-    ) -> str:
-        """首签成功后顺便给万象画卷发当日生图额度（替代被 stop_event 屏蔽的对方 /签到）。
-
-        失败时静默返回空串，不阻断签到主流程。
-        """
-        bridge = getattr(self, "_omnidraw_bridge", None)
-        if bridge is None:
-            return ""
-        try:
-            status = bridge.snapshot(user_id, str(event.get_group_id() or ""))
-        except Exception as exc:
-            logger.warning(
-                f"{LOG_PREFIX} 签到联动额度预检失败: "
-                f"user_id={user_id} error_type={type(exc).__name__}"
-            )
-            return ""
-        if not status.available or not status.checkin_enabled:
-            return ""
-        display_name = str(event.get_sender_name() or "")
-        granted = await bridge.grant_daily_checkin_bonus(
-            user_id, display_name=display_name
-        )
-        if not granted.granted:
-            return ""
-        return f"\n{granted.message}（当日有效，剩余 {granted.remaining} 张）"
+            if background and background.image_path and background.mode == "pixiv_daily":
+                cleanup(background.image_path)
 
     async def _prepare_checkin_record_content(
         self,

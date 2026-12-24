@@ -228,9 +228,9 @@ USERS_DESCRIPTION = (
 
 CHECKIN_INFO_DESCRIPTION = (
     "只读查询签到系统信息，不自动建档、不签到、不扣费，遵守全局与特别分组签到开关。"
-    "scope=status查当前用户签到状态、金币、好感度、主题、称号、成就、生日、加持及万象画卷额度；"
+    "scope=status查当前用户签到状态、金币、好感度、主题、称号、成就、生日、加持；"
     "scope=ranking查当前群聊排行（today/month/streak/total，仅群聊可用，可用ranking_type和limit）；"
-    "scope=shop查商店商品目录、定价、主题拥有状态及万象画卷额度。"
+    "scope=shop查商店商品目录、定价、主题拥有状态。"
     "不执行购买或扣币；用户想购买或更换主题/称号/生日时引导使用对应指令。"
 )
 

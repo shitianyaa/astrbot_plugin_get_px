@@ -37,6 +37,7 @@ let rankingRequest = 0;
 let memberRequest = 0;
 let pendingMemberRead = null;
 let reloadJob = null;
+let safetyJob = null;
 // 宿主已给出主题（首帧注入或 theme 参数）时不再跟随系统偏好。
 let hostThemeKnown = document.documentElement.getAttribute("data-theme-source") === "host"
   || new URLSearchParams(window.location.search).has("theme");
@@ -171,24 +172,24 @@ async function apiPost(endpoint, body = {}) {
   return apiResult(await bridge.apiPost(endpoint, body));
 }
 
-// Batch load thumbnails for blacklist
+const THUMB_BATCH_SIZE = 32;
+
 async function loadBlacklistThumbnails() {
-  const idsWithThumb = state.blacklist
-    .filter(item => item.thumb_id)
-    .map(item => item.illust_id);
-
-  if (!idsWithThumb.length) {
-    state.thumbs = {};
-    return;
+  const blacklist = state.blacklist;
+  const ids = blacklist.filter(item => item.thumb_id).map(item => item.illust_id);
+  const thumbs = {};
+  for (let start = 0; start < ids.length; start += THUMB_BATCH_SIZE) {
+    if (state.blacklist !== blacklist) return;
+    try {
+      const res = await apiPost("image-blacklist/thumb-data-batch", {
+        ids: ids.slice(start, start + THUMB_BATCH_SIZE),
+      });
+      Object.assign(thumbs, res.thumbs);
+    } catch (error) {
+      console.warn("Failed to load blacklist thumbnails:", error);
+    }
   }
-
-  try {
-    const res = await apiPost("image-blacklist/thumb-data-batch", { ids: idsWithThumb });
-    state.thumbs = res.thumbs || {};
-  } catch (error) {
-    console.warn("Failed to load blacklist thumbnails:", error);
-    state.thumbs = {};
-  }
+  if (state.blacklist === blacklist) state.thumbs = thumbs;
 }
 
 function reloadAll() {
@@ -207,7 +208,7 @@ async function refreshAll() {
       await Promise.allSettled([
         apiGet("overview"),
         apiGet("checkin-groups"),
-        safetyPanel.reload(),
+        loadSafety(),
         apiGet("image-blacklist"),
       ]);
 
@@ -580,9 +581,16 @@ function renderSafetyError() {
   els.customTerms.textContent = "安全规则读取失败，请刷新后重试。";
 }
 
+function loadSafety() {
+  if (!safetyJob) {
+    safetyJob = safetyPanel.reload().finally(() => { safetyJob = null; });
+  }
+  return safetyJob;
+}
+
 async function reloadSafety() {
   try {
-    await safetyPanel.reload();
+    await loadSafety();
   } catch (error) {
     renderSafetyError();
     showGlobalError([errorMessage(error, "内容安全数据读取失败")]);
@@ -681,7 +689,7 @@ async function clearCacheStorage() {
   setButtonBusy(els.clearCacheBtn, true, "正在清理…", "一键清理临时缓存");
   try {
     const res = await apiPost("cache-storage/clear");
-    showToast(`缓存已清空，释放了 ${res.freed_human} (${formatCount(res.deleted_files)} 个文件)`);
+    showToast(`缓存清理完成，释放了 ${res.freed_human} (${formatCount(res.deleted_files)} 个文件)`);
     await loadCacheStorage();
   } catch (error) {
     showToast(error.message || "清理缓存失败", "error");

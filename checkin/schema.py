@@ -83,11 +83,7 @@ class SchemaMixin:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("BEGIN IMMEDIATE")
             try:
-                if schema_version in (
-                    1,
-                    CHECKIN_DB_SCHEMA_VERSION,
-                    LEGACY_GROUP_POLICY_SCHEMA_VERSION,
-                ):
+                if schema_version in (1, CHECKIN_DB_SCHEMA_VERSION):
                     self._ensure_v2_record_columns(conn)
                 self._create_checkin_schema(conn)
                 self._sync_builtin_themes(conn)
@@ -306,17 +302,6 @@ class SchemaMixin:
             """
             CREATE INDEX IF NOT EXISTS idx_checkin_group_presence_member_seen
             ON checkin_group_presence (user_id, last_seen_at)
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS omnidraw_quota_purchases (
-                date_key TEXT NOT NULL,
-                user_id TEXT NOT NULL,
-                purchased INTEGER NOT NULL DEFAULT 0,
-                PRIMARY KEY (date_key, user_id),
-                FOREIGN KEY (user_id) REFERENCES checkin_users(user_id) ON DELETE CASCADE
-            )
             """
         )
 

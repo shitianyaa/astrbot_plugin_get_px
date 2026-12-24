@@ -120,49 +120,6 @@ class PixivClient:
         except asyncio.TimeoutError as exc:
             raise TimeoutError(f"Pixiv {operation}超时") from exc
 
-    async def _wait_for_with_retry(self, factory, *, operation: str):
-        """幂等请求失败时做一次轻量重试，缓解瞬时网络抖动。"""
-        try:
-            return await self._wait_for(factory(), operation=operation)
-        except Exception as exc:
-            if self._closed:
-                raise
-            logger.warning(
-                f"{LOG_PREFIX} Pixiv {operation}失败，1 秒后重试: "
-                f"error_type={type(exc).__name__}"
-            )
-            await asyncio.sleep(1.0)
-            if self._closed:
-                raise RuntimeError("Pixiv 客户端已关闭") from exc
-            return await self._wait_for(factory(), operation=operation)
-
-    async def search(self, tag: str, offset: int = 0) -> list[dict]:
-        api = await self._acquire_api()
-        try:
-            resp = await self._wait_for_with_retry(
-                lambda: api.search_illust(
-                    tag,
-                    search_target="partial_match_for_tags",
-                    sort="date_desc",
-                    offset=offset,
-                ),
-                operation="搜索请求",
-            )
-        finally:
-            await self._release_api()
-        return list(resp.get("illusts") or [])
-
-    async def recommended(self, offset: int = 0) -> list[dict]:
-        api = await self._acquire_api()
-        try:
-            resp = await self._wait_for_with_retry(
-                lambda: api.illust_recommended(offset=offset),
-                operation="推荐作品请求",
-            )
-        finally:
-            await self._release_api()
-        return list(resp.get("illusts") or [])
-
     async def illust_detail(self, illust_id: int) -> dict | None:
         api = await self._acquire_api()
         try:

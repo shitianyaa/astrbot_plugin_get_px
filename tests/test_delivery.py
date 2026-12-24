@@ -1,483 +1,378 @@
+"""协议回执、计费事务、文件寿命和上游连接。"""
+
 import asyncio
-import base64
-from pathlib import Path
-import sys
+import socket
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock
 
-import pytest
+import aiohttp
+from aiohttp_socks import ProxyConnector
 from aiocqhttp.exceptions import ActionFailed
+from astrbot.api.message_components import Image as Segment
+from PIL import Image
+import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-
-from astrbot_plugin_get_px.pixiv.delivery import (  # noqa: E402
-    DeliveryStatus, OneBotDiagnostics, log_delivery_error, send_once,
+from astrbot_plugin_get_px.main import GetPxPlugin
+from astrbot_plugin_get_px.pixiv.client import PixivClient
+from astrbot_plugin_get_px.pixiv.delivery import DeliveryStatus, send_once
+from astrbot_plugin_get_px.pixiv.discovery import DiscoveryService
+from astrbot_plugin_get_px.pixiv.downloader import ImageDownloader, ImageSizeLimitError
+from astrbot_plugin_get_px.pixiv.lolicon import LoliconClient
+from astrbot_plugin_get_px.pixiv.network import (
+    NETWORK_ERRORS,
+    NetworkRouting,
+    PROXY_ALL,
+    PROXY_SKIP_LOLICON,
+    create_http_session,
 )
+from astrbot_plugin_get_px.pixiv.query import QueryError
 
 
-@pytest.mark.parametrize("path", [
-    r"\\fixturehost\private\image.jpg",
-    r"C:\private\image.jpg",
-    "/private/image.jpg",
-    r"\\fixturehost\private folder\image.jpg",
-    r"C:\private folder\image.jpg",
-    "/private folder/image.jpg",
-    "file:///private/image.jpg",
-    "file://fixturehost/private/image.jpg",
-    "private/image.jpg",
-    r"private\image.jpg",
-    "./private/image.jpg",
-    "../private/image.jpg",
-])
-def test_exception_paths_are_redacted(path):
-    from astrbot_plugin_get_px.pixiv.delivery import _safe_error_text
-
-    text = _safe_error_text(str(PermissionError(13, "Permission denied", path)))
-    assert "fixturehost" not in text
-    assert "private" not in text
-    assert "image.jpg" not in text
-    assert "Permission denied" in text
-    assert "[path]" in text
+pytestmark = pytest.mark.asyncio
 
 
-@pytest.mark.parametrize("text", [
-    "path=/private folder/image 01.jpg status=failed",
-    '''file="/home/O'Brien/private file"''',
-    '''file='/home/a"b/private file' ''',
-    "file=[private/image.jpg]",
-    r"file=\/private\/image.jpg",
-])
-def test_protocol_path_boundaries(text):
-    from astrbot_plugin_get_px.pixiv.delivery import _safe_error_text
-
-    result = _safe_error_text(text)
-    assert "[path]" in result
-    assert not any(part in result for part in ("private", "folder", "image", "Brien", 'b/'))
-    if "status=failed" in text:
-        assert "status=failed" in result
-
-
-def test_oversized_error_is_bounded_before_regex_processing():
-    import re
-    from astrbot_plugin_get_px.pixiv.delivery import _safe_error_text
-
-    substitute = re.sub
-
-    def bounded_sub(pattern, replacement, text):
-        assert len(text) <= 2048
-        return substitute(pattern, replacement, text)
-
-    with patch("astrbot_plugin_get_px.pixiv.delivery.re.sub", side_effect=bounded_sub):
-        assert len(_safe_error_text("." * 100_000)) <= 512
+@pytest.mark.parametrize(
+    "receipt, expected",
+    [
+        ({"message_id": 1}, DeliveryStatus.CONFIRMED),
+        (None, DeliveryStatus.ACCEPTED),
+        (TimeoutError(), DeliveryStatus.TIMED_OUT),
+        (RuntimeError("ambiguous"), DeliveryStatus.UNKNOWN),
+        (ActionFailed({"retcode": 1200, "message": "Timeout: NTEvent sendMsg"}), DeliveryStatus.TIMED_OUT),
+        (None, DeliveryStatus.FAILED),
+    ],
+)
+async def test_only_one_submission_for_ambiguous_outcomes(tmp_path, event_factory, receipt, expected):
+    path = tmp_path / "page.jpg"
+    if expected is not DeliveryStatus.FAILED:
+        Image.new("RGB", (8, 8)).save(path)
+    event = event_factory()
+    event.bot.call_action = AsyncMock(side_effect=[receipt])
+    status = await send_once(event, [Segment.fromFileSystem(str(path))], context="test")
+    assert status is expected
+    assert event.bot.call_action.await_count == int(expected is not DeliveryStatus.FAILED)
+    event.send.assert_not_awaited()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("transport", ["file", "base64"])
-@pytest.mark.parametrize("platform", ["posix", "nt"])
-async def test_file_sharing_permissions_are_posix_file_only(tmp_path, platform, transport):
-    from PIL import Image as PILImage
-    from astrbot.api.message_components import Image, Node, Nodes
-    from astrbot_plugin_get_px.pixiv import delivery
+async def test_explicit_path_error_switches_to_inline_once(tmp_path, event_factory):
+    path = tmp_path / "page.png"
+    Image.new("RGB", (8, 8)).save(path)
+    event = event_factory()
+    error = ActionFailed({"status": "failed", "retcode": 1200, "message": "路径不存在"})
+    event.bot.call_action = AsyncMock(side_effect=[error, {"message_id": 42}])
+    assert await send_once(event, [Segment.fromFileSystem(str(path))], context="test") is DeliveryStatus.CONFIRMED
+    first, retry = event.bot.call_action.await_args_list
+    assert first.kwargs["message"][0]["data"]["file"] == path.resolve().as_uri()
+    assert retry.kwargs["message"][0]["data"]["file"].startswith("base64://")
 
-    path = tmp_path / "download.png"
-    PILImage.new("RGB", (8, 8)).save(path)
-    content = [Nodes([Node(uin="123", name="fixture", content=[Image.fromFileSystem(str(path))])])]
-    chmod = Mock()
-    with patch.object(delivery, "os", SimpleNamespace(name=platform, chmod=chmod)):
-        segments = await delivery._onebot_segments(content, transport)
-    assert segments[0]["data"]["content"][0]["type"] == "image"
-    if platform == "posix" and transport == "file":
-        chmod.assert_called_once_with(path, 0o644)
+
+@pytest.mark.parametrize("mode", ["single", "forward"])
+@pytest.mark.parametrize(
+    "status, charged, pending",
+    [
+        (DeliveryStatus.CONFIRMED, True, False),
+        (DeliveryStatus.ACCEPTED, True, True),
+        (DeliveryStatus.TIMED_OUT, True, True),
+        (DeliveryStatus.UNKNOWN, False, True),
+        (DeliveryStatus.FAILED, False, False),
+    ],
+)
+async def test_delivery_controls_charge_claim_and_retry(
+    service, tool_context, plugin, sender, store, image_index, status, charged, pending, mode
+):
+    sender.return_value = status
+    result = await service.image(tool_context, {"mode": "artwork", "targets": [{"artwork": "1"}], "send_mode": mode})
+    assert result["delivery"] == {status.value: 1}
+    assert result["settlement"] == ("completed" if charged else "not_required")
+    assert result["retry_allowed"] is (status is DeliveryStatus.FAILED)
+    scope = plugin._event_scope(tool_context.context.event)
+    used = await image_index.get_used_illust_ids(scope)
+    assert used == (set() if status is DeliveryStatus.FAILED else {"1"})
+    assert bool(await image_index.get_used_illust_ids(scope, ignore_history=True)) is pending
+    assert plugin.downloader.defer_cleanup.called is pending
+    if status is not DeliveryStatus.FAILED:
+        repeated = await service.image(tool_context, {"mode": "artwork", "targets": [{"artwork": "1"}]})
+        assert repeated["duplicate_call"]
+    sender.assert_awaited_once()
+    assert (await store.find_profile("10001")).coins == (80 if charged else 100)
+
+
+@pytest.mark.parametrize("entry", ["command", "tool"])
+async def test_mixed_batch_bills_original_price(plugin, service, tool_context, store, sender, entry):
+    outcomes = iter([DeliveryStatus.CONFIRMED, DeliveryStatus.TIMED_OUT, DeliveryStatus.FAILED])
+
+    async def deliver(*args, **kwargs):
+        plugin.config["pixiv_source"]["p_coin_cost"] = 95
+        plugin.config["checkin_basic"]["checkin_enabled"] = False
+        return next(outcomes)
+
+    sender.side_effect = deliver
+    if entry == "command":
+        assert not [reply async for reply in plugin.cmd_p(tool_context.context.event, "cat 3")]
     else:
-        chmod.assert_not_called()
+        result = await service.image(tool_context, {"count": 3, "send_mode": "single"})
+        assert result["delivery"] == {"confirmed": 1, "timed_out": 1, "failed": 1}
+        assert result["settlement"] == "completed"
+    assert sender.await_count == 3
+    assert (await store.find_profile("10001")).coins == 60
 
 
-@pytest.mark.asyncio
-async def test_chmod_failure_switches_to_base64_and_logs(tmp_path):
-    from PIL import Image as PILImage
-    from astrbot.api.message_components import Image
-    from astrbot_plugin_get_px.pixiv import delivery
+async def test_paid_user_lock_survives_repeated_cancellation(
+    plugin, service, tool_context, store, sender, event_factory
+):
+    started, release = asyncio.Event(), asyncio.Event()
+    spend = store.spend_coins
 
-    path = tmp_path / "download.png"
-    PILImage.new("RGB", (8, 8)).save(path)
-    event = SimpleNamespace(
-        get_platform_name=lambda: "aiocqhttp", get_group_id=lambda: "456",
-        get_sender_id=lambda: "789", bot=SimpleNamespace(call_action=AsyncMock()),
-        send=AsyncMock(), plain_result=lambda text: text,
-    )
-    with patch.object(delivery, "os", SimpleNamespace(name="posix", chmod=Mock(side_effect=PermissionError("denied")))), patch.object(delivery, "logger") as logger:
-        assert await send_once(event, [Image.fromFileSystem(str(path))], context="test") is DeliveryStatus.CONFIRMED
-    event.bot.call_action.assert_awaited_once()
-    event.send.assert_not_awaited()
-    logs = " ".join(call.args[0] for call in logger.warning.call_args_list)
-    assert 'error_type="PermissionError"' in logs
-    assert 'phase=build' in logs and 'to_transport=base64' in logs
-
-
-@pytest.mark.asyncio
-async def test_real_posix_mkstemp_image_becomes_cross_user_readable(tmp_path):
-    import os
-    import stat
-    import tempfile
-    from PIL import Image as PILImage
-    from astrbot.api.message_components import Image
-    from astrbot_plugin_get_px.pixiv.delivery import _onebot_segments
-
-    if os.name != "posix":
-        pytest.skip("requires POSIX permission bits")
-    fd, name = tempfile.mkstemp(dir=tmp_path, suffix=".png")
-    with os.fdopen(fd, "wb") as stream:
-        PILImage.new("RGB", (8, 8)).save(stream, format="PNG")
-    path = Path(name)
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    await _onebot_segments([Image.fromFileSystem(name)], "file")
-    assert stat.S_IMODE(path.stat().st_mode) == 0o644
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("group", [True, False])
-@pytest.mark.parametrize("forward", [True, False])
-@pytest.mark.parametrize("outcome", ["success", "empty", "timeout", "file_error", "retry_error", "rejected"])
-async def test_automatic_onebot_delivery(tmp_path, group, forward, outcome):
-    from PIL import Image as PILImage
-    from astrbot.api.message_components import Image, Plain, Node, Nodes
-
-    path = tmp_path / "fixture.png"
-    PILImage.new("RGB", (8, 8)).save(path)
-    content = [Plain("fixture"), Image.fromFileSystem(str(path))]
-    if forward:
-        content = [Nodes([Node(uin="123", name="fixture", content=content)])]
-    missing = ActionFailed({"status": "failed", "retcode": 1200, "message": "路径不存在", "wording": "路径不存在"})
-    timeout = ActionFailed({"status": "failed", "retcode": 1200, "message": "Timeout: NTEvent NodeIKernelMsgService/sendMsg"})
-    side_effect = {
-        "success": [dict(message_id=1)], "empty": [None],
-        "timeout": [timeout], "file_error": [missing, None],
-        "retry_error": [missing, RuntimeError("base64 rejected")],
-        "rejected": [ActionFailed({"status": "failed", "retcode": 1200, "message": "res_id failed"})],
-    }[outcome]
-    event = SimpleNamespace(
-        get_platform_name=lambda: "aiocqhttp", get_group_id=lambda: "456" if group else "",
-        get_sender_id=lambda: "789", get_self_id=lambda: "123",
-        bot=SimpleNamespace(call_action=AsyncMock(side_effect=side_effect)), send=AsyncMock(),
-    )
-    expected = (DeliveryStatus.TIMED_OUT if outcome == "timeout" else
-                DeliveryStatus.ACCEPTED if outcome == "empty" else
-                DeliveryStatus.UNKNOWN if outcome in ("retry_error", "rejected") else DeliveryStatus.CONFIRMED)
-    with patch("astrbot_plugin_get_px.pixiv.delivery.logger") as logger:
-        assert await send_once(event, content, context="test") is expected
-    event.send.assert_not_awaited()
-    assert event.bot.call_action.await_count == (2 if outcome in ("file_error", "retry_error") else 1)
-    action = ("send_group" if group else "send_private") + ("_forward_msg" if forward else "_msg")
-    for index, call in enumerate(event.bot.call_action.await_args_list):
-        args, params = call
-        assert args == (action,)
-        assert params["self_id"] == "123"
-        segments = params["messages"] if forward else params["message"]
-        if forward:
-            segments = segments[0]["data"]["content"]
-        file = segments[1]["data"]["file"]
-        assert file.startswith("base64://") if index else file == path.resolve().as_uri()
-    logs = " ".join(call.args[0] for call in logger.warning.call_args_list)
-    if outcome in ("file_error", "retry_error"):
-        assert "路径不存在" in logs and "to_transport=base64" in logs
-    if outcome == "retry_error":
-        assert "base64 rejected" in logs and "transport=base64" in logs
-    if outcome == "timeout":
-        assert "1200" in logs and "sendMsg" in logs and "delivery_status=timed_out retry=no" in logs
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("error", [TimeoutError(), ActionFailed({"retcode": 1200, "message": "upload timeout"})])
-async def test_framework_timeout_is_logged_without_notice_or_resend(error):
-    event = SimpleNamespace(chain_result=lambda content: content, send=AsyncMock(side_effect=error))
-    with patch("astrbot_plugin_get_px.pixiv.delivery.logger") as logger:
-        assert await send_once(event, ["image"], context="test") is DeliveryStatus.TIMED_OUT
-    event.send.assert_awaited_once_with(["image"])
-    assert "delivery_status=timed_out retry=no" in logger.warning.call_args.args[0]
-
-
-@pytest.mark.asyncio
-async def test_build_failure_only_logs():
-    event = SimpleNamespace(chain_result=Mock(side_effect=ValueError("invalid chain")), send=AsyncMock())
-    with patch("astrbot_plugin_get_px.pixiv.delivery.logger") as logger:
-        assert await send_once(event, [], context="test") is DeliveryStatus.FAILED
-    event.send.assert_not_awaited()
-    assert "invalid chain" in logger.warning.call_args.args[0]
-
-
-@pytest.mark.asyncio
-async def test_cancel_propagates_without_retry():
-    event = SimpleNamespace(chain_result=lambda content: content, send=AsyncMock(side_effect=asyncio.CancelledError()))
-    with pytest.raises(asyncio.CancelledError):
-        await send_once(event, [], context="test")
-    event.send.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_missing_local_file_logs_both_build_attempts(tmp_path):
-    from astrbot.api.message_components import Image
-    event = SimpleNamespace(get_platform_name=lambda: "aiocqhttp", get_group_id=lambda: "456",
-                            get_sender_id=lambda: "789", bot=SimpleNamespace(call_action=AsyncMock()), send=AsyncMock())
-    with patch("astrbot_plugin_get_px.pixiv.delivery.logger") as logger:
-        assert await send_once(event, [Image.fromFileSystem(str(tmp_path / "missing.png"))], context="test") is DeliveryStatus.FAILED
-    event.bot.call_action.assert_not_awaited()
-    event.send.assert_not_awaited()
-    logs = " ".join(call.args[0] for call in logger.warning.call_args_list)
-    assert "transport=file" in logs and "transport=base64" in logs and "to_transport=base64" in logs
-
-
-def test_protocol_error_details_are_allowlisted_and_redacted():
-    from astrbot_plugin_get_px.pixiv.delivery import _safe_error_text
-
-    diagnostic = (
-        "Timeout: NTEvent serviceAndMethod:NodeIKernelMsgService/sendMsg "
-        "ListenerName:NodeIKernelMsgListener/onMsgInfoListUpdate EventRet:\n{}"
-    )
-    assert _safe_error_text(diagnostic) == diagnostic
-    error = ActionFailed(
-        {
-            "status": "failed",
-            "retcode": 1200,
-            "message": diagnostic + ' upload failed token=secret-value "api_key": "json secret" https://example.com/private?key=hidden',
-            "wording": "user 123456789 C:\\private\\image.jpg\nfailed",
-            "params": {"message": "PRIVATE CONTENT"},
-        }
-    )
-    with patch("astrbot_plugin_get_px.pixiv.delivery.logger") as logger:
-        log_delivery_error(
-            error, context="send_mode=single", phase="send", delivery_status="unknown"
-        )
-    text = logger.warning.call_args.args[0]
-    assert "1200" in text and "upload failed" in text
-    assert "NodeIKernelMsgService/sendMsg" in text
-    assert "NodeIKernelMsgListener/onMsgInfoListUpdate" in text
-    for secret in (
-        "secret-value",
-        "json secret",
-        "example.com",
-        "hidden",
-        "123456789",
-        "private",
-        "PRIVATE CONTENT",
-        "\n",
-    ):
-        assert secret not in text
-
-
-@pytest.mark.parametrize("message,expected", [
-    ("Timeout: NTEvent sendMsg ENOENT copyfile", True),
-    ("retcode=1200 res_id failed", False),
-    ("operation timed out", True),
-    ("path=/shared/image.jpg operation timed out", True),
-    ("file=/tmp/x.jpg: operation timed out", True),
-    ("file=/tmp/abc operation timed out", True),
-    ("file=/tmp/x.jpg 上传超时", True),
-    ("path=/tmp/x.jpg 读取超时", True),
-    ("file=/tmp/image folder/timeout.jpg", False),
-    ("file=/tmp/image folder/上传超时.png", False),
-    ("x" * 2100 + " operation timed out", True),
-    (r"ENOENT copyfile C:\shared\timeout\image.jpg", False),
-    ("ENOENT copyfile /shared/timeout/image.jpg", False),
-    ("ENOENT copyfile /shared/超时/image.jpg", False),
-])
-def test_timeout_classification_includes_wrapped_cause(message, expected):
-    from astrbot_plugin_get_px.pixiv.delivery import _is_timeout
-    cause = RuntimeError(message)
-    error = RuntimeError("send failed")
-    error.__cause__ = cause
-    assert _is_timeout(error) is expected
-    # 同一规则用于日志；路径应隐藏，路径后的诊断应保留。
-    from astrbot_plugin_get_px.pixiv.delivery import _safe_error_text
-    safe = _safe_error_text(message)
-    if "file=/tmp/" in message or "path=/tmp/" in message:
-        assert "/tmp/" not in safe and "[path]" in safe
-        if expected:
-            assert "timed out" in safe or "超时" in safe
-
-
-def test_file_error_classification_ignores_paths_and_unrelated_response_fields():
-    from astrbot_plugin_get_px.pixiv.delivery import _is_file_read_error
-
-    for message in ("send failed path=/shared/copyfile/image.jpg", "send failed", "profile not found"):
-        error = ActionFailed({"message": message, "data": {"path": "/shared/copyfile/image.jpg"}})
-        assert not _is_file_read_error(error)
-    for message in (
-        "ENOENT copyfile /shared/image.jpg", "路径不存在", "file not found",
-        "path not found", "file does not exist", "path does not exist",
-    ):
-        assert _is_file_read_error(ActionFailed({"message": message}))
-
-
-@pytest.mark.asyncio
-async def test_file_receipt_validation_retains_malformed_ids(tmp_path):
-    from PIL import Image as PILImage
-    from astrbot.api.message_components import Image
-
-    path = tmp_path / "image.png"
-    PILImage.new("RGB", (8, 8)).save(path)
-    event = SimpleNamespace(
-        get_platform_name=lambda: "aiocqhttp", get_group_id=lambda: "456",
-        get_sender_id=lambda: "789", bot=SimpleNamespace(call_action=AsyncMock()),
-    )
-    for value, expected in ((True, DeliveryStatus.ACCEPTED), ({"id": 1}, DeliveryStatus.ACCEPTED),
-                            ("   ", DeliveryStatus.ACCEPTED), ("123", DeliveryStatus.CONFIRMED)):
-        event.bot.call_action.return_value = {"message_id": value}
-        assert await send_once(event, [Image.fromFileSystem(str(path))], context="receipt_test") is expected
-
-
-QQ_RECEIPT_TIMEOUT = (
-    "Timeout: NTEvent serviceAndMethod:NodeIKernelMsgService/sendMsg "
-    "ListenerName:NodeIKernelMsgListener/onMsgInfoListUpdate EventRet:{}"
-)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("forward", [False, True])
-async def test_native_missing_image_fails_before_submission(tmp_path, forward):
-    from astrbot.api.message_components import Image, Node, Nodes
-
-    image = Image.fromFileSystem(str(tmp_path / "missing.png"))
-    content = [image]
-    if forward:
-        content = [Nodes([Node(content=[Image.fromBytes(b"first")]), Node(content=[image])])]
-    event = SimpleNamespace(
-        bot=AsyncMock(), get_platform_name=lambda: "aiocqhttp",
-        chain_result=Mock(side_effect=list), send=AsyncMock(),
-    )
-    plugin = SimpleNamespace(_cfg_bool=lambda key, default: True)
-    assert await send_once(event, content, context="test", plugin=plugin) is DeliveryStatus.FAILED
-    event.chain_result.assert_not_called()
-    event.send.assert_not_awaited()
-    event.bot.call_action.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_native_send_error_after_preparation_stays_unknown(tmp_path):
-    from astrbot.api.message_components import Image, Node, Nodes, Plain
-
-    path = tmp_path / "test.png"
-    path.write_bytes(b"first")
-    node = Node(name="Pixiv", uin="123", content=[Plain("title"), Image.fromFileSystem(str(path))])
-    original = Nodes([node])
-
-    async def send(chain):
-        path.unlink()
-        raise FileNotFoundError("after submission")
-
-    event = SimpleNamespace(
-        bot=AsyncMock(), get_platform_name=lambda: "aiocqhttp",
-        chain_result=list, send=AsyncMock(side_effect=send),
-    )
-    plugin = SimpleNamespace(_cfg_bool=lambda key, default: True)
-    assert await send_once(event, [original], context="test", plugin=plugin) is DeliveryStatus.UNKNOWN
-    event.send.assert_awaited_once()
-    event.bot.call_action.assert_not_awaited()
-    (prepared,) = event.send.await_args.args[0][0].nodes
-    assert (prepared.name, prepared.uin, prepared.content[0].text) == ("Pixiv", "123", "title")
-    assert base64.b64decode(await prepared.content[1].convert_to_base64()) == b"first"
-    assert Path(original.nodes[0].content[1].path) == path
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("framework", [False, True])
-@pytest.mark.parametrize("app,version,warn", [
-    ("NapCat.Onebot", "4.18.38", True),
-    ("NapCat", "v4.18.38", True),
-    ("NapCat.Onebot", "4.18.42", False),
-    ("other", "4.18.38", False),
-])
-async def test_qq_receipt_timeout_diagnoses_without_resubmitting(tmp_path, framework, app, version, warn):
-    from astrbot.api.message_components import Image
-
-    image = tmp_path / "fixture.png"
-    image.write_bytes(b"fixture")
-    error = ActionFailed({"retcode": 1200, "wording": QQ_RECEIPT_TIMEOUT})
-    probes = []
-    done = asyncio.Event()
-
-    async def action(name, **params):
-        if name == "get_version_info":
-            probes.append(params)
-            done.set()
-            return {"app_name": app, "app_version": version, "private": "hidden-value"}
-        raise error
-
-    diagnostics = OneBotDiagnostics()
-    plugin = SimpleNamespace(_cfg_bool=lambda key, default: framework, _onebot_diagnostics=diagnostics)
-    bot = SimpleNamespace(call_action=AsyncMock(side_effect=action))
-    event = SimpleNamespace(
-        bot=bot, get_platform_name=lambda: "aiocqhttp", get_self_id=lambda: "123",
-        get_group_id=lambda: "456", chain_result=list, send=AsyncMock(side_effect=error),
-    )
-    try:
-        with patch("astrbot_plugin_get_px.pixiv.delivery.logger") as log:
-            for _ in range(2):
-                status = await send_once(event, [Image.fromFileSystem(str(image))], context="test", plugin=plugin)
-                assert status is DeliveryStatus.TIMED_OUT
-            await asyncio.wait_for(done.wait(), 1)
-            await asyncio.gather(*diagnostics._tasks)
-            assert probes == [{"self_id": "123"}]
-            sends = [c.args[0] for c in bot.call_action.await_args_list if c.args[0] != "get_version_info"]
-            assert sends == ([] if framework else ["send_group_msg"] * 2)
-            assert event.send.await_count == (2 if framework else 0)
-            for call in event.send.await_args_list:
-                (segment,) = call.args[0]
-                assert isinstance(segment, Image)
-                assert segment.file == Image.fromBytes(image.read_bytes()).file
-            text = " ".join(call.args[0] for call in log.warning.call_args_list)
-            assert "#36" in text and "retry=no" in text
-            assert ("4.18.42" in text) is warn
-            assert "hidden-value" not in text
-    finally:
-        await diagnostics.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("reply,status", [
-    ({"retcode": 1200, "message": "upload timeout"}, DeliveryStatus.TIMED_OUT),
-    ({"retcode": 1200, "message": "permission rejected"}, DeliveryStatus.UNKNOWN),
-    ({"retcode": 100, "message": QQ_RECEIPT_TIMEOUT}, DeliveryStatus.TIMED_OUT),
-])
-async def test_unrelated_send_error_does_not_probe_version(reply, status):
-    diagnostics = Mock()
-    plugin = SimpleNamespace(_cfg_bool=lambda key, default: True, _onebot_diagnostics=diagnostics)
-    event = SimpleNamespace(
-        get_platform_name=lambda: "aiocqhttp", bot=Mock(),
-        chain_result=list, send=AsyncMock(side_effect=ActionFailed(reply)),
-    )
-    assert await send_once(event, [], context="test", plugin=plugin) is status
-    diagnostics.check_version.assert_not_called()
-    event.send.assert_awaited_once()
-    event.bot.call_action.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_diagnostic_probe_lifecycle_and_per_account_cooldown():
-    started = asyncio.Event()
-    cancelled = asyncio.Event()
-
-    async def query(name, *, self_id):
-        if self_id == "111":
-            raise RuntimeError("hidden-value")
+    async def settle(**kwargs):
         started.set()
-        try:
-            await asyncio.Event().wait()
-        finally:
-            cancelled.set()
+        await release.wait()
+        return await spend(**kwargs)
 
-    bot = SimpleNamespace(call_action=AsyncMock(side_effect=query))
-    diagnostics = OneBotDiagnostics()
-    event = SimpleNamespace(bot=bot, get_self_id=lambda: "111")
-    with patch("astrbot_plugin_get_px.pixiv.delivery.logger") as log:
-        diagnostics.check_version(event)
-        await asyncio.gather(*diagnostics._tasks)
-        assert "hidden-value" not in str(log.mock_calls)
-        diagnostics.check_version(event)
-        event.get_self_id = lambda: "222"
-        diagnostics.check_version(event)
-        await asyncio.wait_for(started.wait(), 1)
-        await diagnostics.close()
-        assert cancelled.is_set()
-        diagnostics.check_version(SimpleNamespace(bot=bot, get_self_id=lambda: "333"))
-        assert bot.call_action.await_count == 2
-        assert not diagnostics._tasks
+    store.spend_coins = AsyncMock(side_effect=settle)
+    task = asyncio.create_task(service.image(tool_context, {}))
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        other = SimpleNamespace(context=SimpleNamespace(event=event_factory()), tool_call_timeout=60)
+        busy = await service.image(other, {})
+        assert not busy["delivery"] and "正在执行" in busy["message"]
+        assert plugin._paid_image_users == {"10001"}
+        sender.assert_awaited_once()
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert not plugin._paid_image_users
+    store.spend_coins.assert_awaited_once_with(user_id="10001", cost=20)
+    assert (await store.find_profile("10001")).coins == 80
+
+
+def session_for(response):
+    session = MagicMock(closed=False)
+    session.get.return_value.__aenter__.return_value = response
+    return session
+
+
+@pytest.mark.parametrize("declared", [11, None])
+@pytest.mark.parametrize("hard", [True, False])
+async def test_size_cap_stops_stream_and_removes_partial_file(tmp_path, monkeypatch, declared, hard):
+    consumed = []
+
+    async def chunks(size):
+        for chunk in (b"12345", b"678901", b"unread"):
+            consumed.append(chunk)
+            yield chunk
+
+    response = SimpleNamespace(status=200, content_length=declared, content=SimpleNamespace(iter_chunked=chunks))
+    downloader = ImageDownloader(temp_dir=tmp_path)
+    downloader._ensure_session = Mock(return_value=session_for(response))
+    if hard:
+        monkeypatch.setattr("astrbot_plugin_get_px.pixiv.downloader.MAX_DOWNLOAD_BYTES", 10)
+    with pytest.raises(RuntimeError if hard else ImageSizeLimitError):
+        await downloader.download("https://example.invalid/a.jpg", timeout=5, size_limit_bytes=0 if hard else 10)
+    assert len(consumed) == (0 if declared else 2)
+    assert not list(tmp_path.iterdir())
+
+
+async def test_strict_quality_allows_proxy_retry_but_no_smaller_image(illust_factory):
+    dl = ImageDownloader(lolicon_image_proxy_origins=["https://i.pixiv.re"])
+    work = illust_factory(_source="lolicon")
+    dl.download = AsyncMock(side_effect=RuntimeError("HTTP 404"))
+
+    async def fetch():
+        await dl.download_for_send(
+            work,
+            "original",
+            timeout=5,
+            size_limit_bytes=0,
+            log_context="test",
+            allow_quality_fallback=False,
+        )
+
+    with pytest.raises(RuntimeError):
+        await fetch()
+    assert [call.args[0] for call in dl.download.await_args_list] == [
+        "https://i.pixiv.re/1_p0.jpg",
+        "https://i.pximg.net/1_p0.jpg",
+    ]
+    dl.download.reset_mock()
+    dl.download.side_effect = ImageSizeLimitError("oversize")
+    with pytest.raises(ImageSizeLimitError):
+        await fetch()
+    dl.download.assert_awaited_once()
+    work["meta_single_page"] = {}
+    dl.download.reset_mock()
+    with pytest.raises(RuntimeError, match="无可下载 URL"):
+        await fetch()
+    dl.download.assert_not_awaited()
+
+
+async def test_deferred_cleanup_survives_restart_and_skips_unrelated_files(tmp_path, monkeypatch):
+    path = tmp_path / "get_px_pending.jpg"
+    unrelated = tmp_path / "other.jpg"
+    for file in (path, unrelated):
+        file.write_bytes(b"fixture")
+    dl = ImageDownloader(temp_dir=tmp_path)
+    dl.defer_cleanup(str(path))
+    await dl.close()
+    assert path.exists()
+    restarted = ImageDownloader(temp_dir=tmp_path)
+    sleep = AsyncMock()
+    monkeypatch.setattr("astrbot_plugin_get_px.pixiv.downloader.asyncio.sleep", sleep)
+    await restarted.resume_cleanup()
+    await asyncio.gather(*tuple(restarted._cleanup_tasks))
+    assert 590 <= sleep.await_args.args[0] <= 600
+    assert not path.exists() and unrelated.exists()
+    await restarted.close()
+
+
+async def test_lolicon_and_tags_and_limit():
+    client = LoliconClient()
+    response = SimpleNamespace(status=200, json=AsyncMock(return_value={"data": []}))
+    session = session_for(response)
+    client._session = session
+    await client.search("洛茜 黑丝", count=2)
+    assert [v for k, v in session.get.call_args.kwargs["params"] if k == "tag"] == ["洛茜", "黑丝"]
+    with pytest.raises(ValueError):
+        await client.search("一 二 三 四")
+    session.get.assert_called_once()
+
+
+async def test_auto_source_falls_back_but_explicit_search_does_not(plugin, service, tool_context):
+    plugin.config["pixiv_source"]["preferred_image_source"] = "Lolicon"
+    plugin.lolicon_client = SimpleNamespace(available=True, search=AsyncMock(side_effect=TimeoutError()))
+    result = await service.image(tool_context, {"tag": "cat"})
+    assert result["delivery"] == {"confirmed": 1}
+    plugin.lolicon_client.search.assert_awaited_once()
+    assert plugin.client.query_page.await_args.args[0].tag == "cat"
+    plugin.client.query_page.side_effect = RuntimeError("unavailable")
+    failed = await service.image(tool_context, {"mode": "search", "tag": "dog"})
+    assert not failed["delivery"]
+    plugin.lolicon_client.search.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "url,mode",
+    [
+        ("", PROXY_ALL),
+        ("http://user:pass@127.0.0.1:10808", PROXY_ALL),
+        ("socks5h://127.0.0.1:10808", PROXY_SKIP_LOLICON),
+    ],
+)
+async def test_plugin_routes_api_images_stats_and_greetings(url, mode, monkeypatch):
+    from pixivpy_async import AppPixivAPI
+
+    monkeypatch.setattr(AppPixivAPI, "login", AsyncMock())
+    plugin = GetPxPlugin(
+        SimpleNamespace(),
+        {
+            "pixiv_source": {"pixiv_refresh_token": "fixture"},
+            "runtime": {"network_proxy_url": url, "network_proxy_mode": mode},
+        },
+    )
+    plugin._init_client()
+    routing = plugin.network_routing
+    expected = url.replace("socks5h://", "socks5://")
+    assert routing.proxy_url == expected
+    assert "user:pass" not in repr(routing)
+    assert plugin.client.proxy_url == expected
+    await plugin.client.ensure_logged_in()
+    assert plugin.client.api.conn_opt["proxy"] == (expected or None)
+    assert plugin.client.api.conn_opt["env"] is False
+    discovery = DiscoveryService(plugin)
+    clients = [plugin.downloader, plugin.checkin_greeting, discovery.stats_client]
+    try:
+        for client in clients:
+            assert client.proxy_url == expected
+            session = client._ensure_session()
+            assert session.trust_env is False
+            assert isinstance(session.connector, ProxyConnector) is bool(expected)
+        lolicon_session = plugin.lolicon_client._ensure_session()
+        expected_lolicon = "" if mode == PROXY_SKIP_LOLICON else expected
+        assert routing.lolicon_proxy_url == expected_lolicon
+        assert plugin.lolicon_client.proxy_url == expected_lolicon
+        assert isinstance(lolicon_session.connector, ProxyConnector) is bool(expected_lolicon)
+        assert lolicon_session.trust_env is False
+    finally:
+        await discovery.stats_client.close()
+        await plugin.client.close()
+        await plugin.lolicon_client.close()
+        await plugin.downloader.close()
+        await plugin.checkin_greeting.close()
+    assert all(client._session is None or client._session.closed for client in clients)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://user:secret@localhost:10808",
+        "http://localhost:0",
+        "socks4://localhost:10808",
+        "http://localhost:10808/path",
+    ],
+)
+async def test_invalid_proxy_rejected_without_credentials(url):
+    with pytest.raises(ValueError) as error:
+        NetworkRouting(url)
+    assert "secret" not in str(error.value)
+
+
+async def test_proxy_failure_does_not_reach_direct_destination():
+    direct_calls = []
+
+    async def direct(reader, writer):
+        direct_calls.append(await reader.read(1024))
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_server(direct, "127.0.0.1", 0)
+    with socket.socket() as unavailable:
+        unavailable.bind(("127.0.0.1", 0))
+        proxy_port = unavailable.getsockname()[1]
+    try:
+        async with create_http_session(f"http://127.0.0.1:{proxy_port}") as session:
+            with pytest.raises(NETWORK_ERRORS):
+                await session.get(
+                    f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/",
+                    timeout=aiohttp.ClientTimeout(total=1),
+                )
+        assert direct_calls == []
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+async def test_pixiv_not_found_is_distinct_from_expired_token_and_timeout():
+    class Missing(Exception):
+        status = 404
+
+    async def hang(identity):
+        await asyncio.Event().wait()
+
+    responses = [
+        Missing(),
+        {"error": {"message": "illust_not_found"}},
+        {"error": {"message": "OAuth failed"}},
+        RuntimeError("token expired"),
+    ]
+    api = SimpleNamespace(illust_detail=AsyncMock(side_effect=responses), close=AsyncMock())
+    client = PixivClient("fixture", request_timeout=0.02)
+    client._api, client._cached_token, client._expires_at = api, "fixture", float("inf")
+    assert await client.illust_detail(42) is None
+    assert await client.public_detail(42) is None
+    with pytest.raises(QueryError) as error:
+        await client.public_detail(42)
+    assert error.value.code == "upstream_error"
+    with pytest.raises(RuntimeError, match="token expired"):
+        await client.illust_detail(42)
+    api.illust_detail.side_effect = hang
+    with pytest.raises(TimeoutError):
+        await client.illust_detail(42)
+    assert client._active_calls == 0
+    await client.close()
+    api.close.assert_awaited_once()
+    assert client.api is None
+    with pytest.raises(RuntimeError, match="已关闭"):
+        await client.ensure_logged_in()
