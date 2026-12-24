@@ -1,141 +1,225 @@
+<div align="center">
+
 # 画境拾珍
 
-![版本 v4.1.0](https://img.shields.io/badge/version-4.1.0-blue?style=flat-square)
-![AstrBot ≥ 4.16](https://img.shields.io/badge/AstrBot-%3E%3D4.16-orange?style=flat-square)
-![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue?style=flat-square)
-[![许可证 MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
+<img src="https://count.getloli.com/@astrbot-plugin-get-px?name=astrbot-plugin-get-px&theme=booru-jaypee&padding=6&offset=0&align=top&scale=1&pixelated=1&darkmode=auto" alt="count" />
 
-在 QQ 聊天里按标签找插画、看 Pixiv 榜单，也可以每天签到，用金币换主题和背景。
+AstrBot 图片与签到插件，支持 Lolicon / Pixiv 搜图、模型取图、每日签到和金币商店。
 
-[使用指南](docs/usage.md) · [配置与升级](docs/configuration.md) · [架构与维护](docs/architecture.md) · [更新日志](CHANGELOG.md)
+![版本 4.1.0](https://img.shields.io/badge/version-4.1.0-blue?style=flat-square)
+![许可证 MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)
+[![AstrBot ≥ 4.16](https://img.shields.io/badge/AstrBot-%3E%3D4.16-orange?style=flat-square)](#运行环境)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue?style=flat-square)](#运行环境)
+[![NapCat 推荐 4.18.42+](https://img.shields.io/badge/NapCat-推荐%204.18.42%2B-8b5cf6?style=flat-square)](#运行环境)
 
-## 先发一张图
+<a href="https://qm.qq.com/q/cPQnFNtdN6"><img alt="QQ Group" src="https://img.shields.io/badge/QQ%E7%BE%A4-Bot%E6%B5%8B%E8%AF%95%E7%BE%A4-12B7F5?style=flat-square&logo=tencentqq&logoColor=white" /></a>
 
-画境拾珍是 AstrBot 插件，支持通过 `aiocqhttp` 连接 OneBot v11 协议端。
-需要 AstrBot 4.16 或更高版本、Python 3.10 或更高版本。
+> 欢迎来 QQ 群 **209949919** 交流、讨论，一起玩耍！
 
-在 AstrBot WebUI 的插件页选择从仓库安装，粘贴下方地址。也可以导入仓库 ZIP 包。
+<br>
+<img src="logo.png" alt="画境拾珍 Logo" width="180">
+
+</div>
+
+## 目录
+
+- [快速开始（安装、升级、Pixiv Token 获取）](#快速开始)
+- [图片获取（指令、模型取图、收费）](#图片获取)
+- [签到与商店（每日签到、主题、金币）](#签到与商店)
+- [管理与配置（WebUI、常用配置、内容安全）](#管理与配置)
+- [常见问题（超时、搜图、画质、反代与代理）](#常见问题)
+- [更多文档与致谢](#更多文档)
+
+## 快速开始
+
+### 运行环境
+
+需要 **AstrBot 4.16 及以上版本** 和 **Python 3.10 及以上版本**，通过 `aiocqhttp` 适配器连接 OneBot v11 协议端。
+
+> [!TIP]
+> 使用 NapCat 时，推荐 **4.18.42 或更高版本**。有用户反馈，搭配 NapCat 4.18.38 时 `/p` 发图出现 `sendMsg` 超时（`retcode=1200`），升级 NapCat 至 4.18.42 后恢复正常。详见 [#36](https://github.com/shitianyaa/astrbot_plugin_get_px/issues/36)。
+
+### 安装与首次使用
+
+1. 在 AstrBot WebUI 插件页安装，粘贴仓库地址：`https://github.com/shitianyaa/astrbot_plugin_get_px`；也可下载仓库 ZIP 后选择「导入压缩包」。
+2. 默认使用 Lolicon，无需 Token。需要 Pixiv 搜索、榜单或作者作品时，填写 `pixiv_refresh_token`（[获取方法](#获取-pixiv-token)）。
+3. 向 Bot 发送：
 
 ```text
-https://github.com/shitianyaa/astrbot_plugin_get_px
+/p 初音ミク 3
+/签到
+/签到状态
+/签到日历 2026-08
+/刷新背景
+/签到帮助
 ```
 
-加载插件后，在已连接的聊天里发送 `/p`。默认使用 Lolicon，无需 Pixiv Token。
-收到第一张图片后，试试带标签和数量的指令。
+主要支持 QQ OneBot / aiocqhttp，其他平台需自行测试兼容性。签到卡和日历依赖 AstrBot T2I 渲染服务，公共服务不稳定时建议[自行部署 T2I](https://docs.astrbot.app/others/self-host-t2i.html)。
+
+全部指令见[使用指南](docs/usage.md)。文档使用默认前缀 `/`，可替换为 AstrBot 配置的其他唤醒前缀。
+
+### 获取 Pixiv Token
+
+使用 Chrome / Edge 浏览器扩展 [pixiv-token-extension](https://github.com/shitianyaa/pixiv-token-extension)：
+
+1. 按扩展仓库说明安装；从源码加载时选择其中的 `extension` 文件夹。
+2. 在浏览器登录 Pixiv，点击扩展图标，等待获取 Token。
+3. 复制 `refresh_token`，填入本插件配置的 `pixiv_refresh_token`，保存并重载。
+
+### 升级提醒
+
+> [!WARNING]
+> 升级前请先备份插件配置和数据目录。支持从已完成迁移的 **v3.8.0 及以上版本** 升级；更早版本须先按顺序经过 v3.0.0 / v3.8.0 完成迁移。新安装默认关闭全局签到开关（已有配置不受影响），代理默认直连。详见[升级基线](docs/configuration.md#升级基线)及[更新日志](CHANGELOG.md#v410-2026-12-22)。
+
+## 图片获取
+
+### 指令取图
+
+| 指令 | 说明 |
+| --- | --- |
+| `/p 初音ミク 3` | 按标签取 3 张图片 |
+| `/p 5` | 随机取 5 张图片 |
+| `/pd 152067485 1` | 下载并发送指定作品的第 1 页，页码可省略 |
+| `/pr 周 3` | 按周榜顺序发送 3 张，也支持日／月或 day／week／month |
+
+`/p` 统一随机与空格 AND 组合搜索，按配置优先级选择图源并在失败或无结果时尝试另一源；`/pd`、`/pr` 需要 Pixiv Token 且不跨源回退。普通取图按会话 10 分钟去重，指定作品可重取历史但仍检查在途占用。详见[使用指南](docs/usage.md)。
+
+### 模型原生取图
+
+和模型聊天时，可以直接说：
+
+- 「来三张初音ミク的竖图」
+- 「发一张白子，限定蔚蓝档案」
+- 「看看 Pixiv 最新周榜」
+- 「把这个作品链接的第 2 张发给我」
+- 「发几张刚才那张图同作者同类型的」（优先同作品其余页，不足时回退同作者相关图；不含签到卡）
+- 「帮我签到」或「看看今天群签到排行 / 商店里有什么主题」
+
+插件提供 **4 个常驻取图与查询工具**（取图、公开与最近发图查询、作者查询、余额与上下文查询），以及 **2 个随全局签到开关条件注册的签到工具**（`get_px_checkin_info` 与 `get_px_checkin`），并随包附带 [get-px-image Skill](skills/get-px-image/SKILL.md) 和 [get-px-checkin Skill](skills/get-px-checkin/SKILL.md)。只读查询免费，发图与指令共用安全规则、去重和结算。
+
+#### 与生图插件同时使用
+
+同时安装生图插件时，模型可能把「找图」「发张图」误判为生成新图片，可在当前人格提示词中加入：
 
 ```text
-/p 风景
-/p 白子 蔚蓝档案 2
-/p 3
+只有用户明确要求生成或创作新图片，例如“生图”“画图”“画一张”或让你“自拍”时，才调用生图插件的工具。
+用户说“找图”“搜图”“发张角色图”“来张插画”等时，默认表示查找或发送已有作品，使用画境拾珍 get_px 的工具：直接发图调用 get_px_image，需要先查询或挑选候选时调用 get_px_artworks。
 ```
 
-上面三条指令分别查找风景图、同时匹配两个标签的两张图，以及三张随机图。
-默认每次最多取 5 张。同一用户两次取图默认间隔 3 秒。
+### 收费说明
 
-## 选择取图方式
+全局签到与当前会话签到均开启且 `p_coin_cost > 0` 时，`/p`、`/pd`、`/pr` 与模型发图按张收费，默认每张 **20 金币**；关闭全局签到、在特别分组中关闭签到或将单价设为 `0` 时免费。正常提交或发送超时均计费（超时不自动补发或退款）；下载、构建失败及其他明确发送失败不扣费。
 
-| 想看什么 | 发送 | 需要 Pixiv Token |
-| --- | --- | --- |
-| 随机插画 | `/p` | 否 |
-| 指定标签 | `/p 星空 2` | 否 |
-| 指定作品的第一页 | `/pd 152067485` | 是 |
-| 多页作品的第二页 | `/pd 152067485 2` | 是 |
-| 日榜、周榜或月榜 | `/pr 周 3` | 是 |
+## 签到与商店
 
-`/p` 最后的独立数字表示张数。`/pd` 接受作品 ID 或标准作品链接，最后的数字表示页码。
-同一聊天里，普通取图会避开最近 10 分钟用过的作品页。想重看某张图时可用 `/pd` 指定。
+### 每日签到
 
-### 启用 Pixiv
-
-在「插件配置 → Pixiv 图源与下载」填写 `pixiv_refresh_token`，保存后重载插件。
-可将首选图片源切换为 Pixiv。普通取图在首选源请求失败或没有结果时会尝试另一可用源。
-指定作品和榜单只使用 Pixiv。请妥善保管 Token，避免在群聊或截图中公开。
-
-### 用自然语言找图
-
-启用模型工具后，可以直接提出需求，也可以先查作品再决定要不要发图。
-
-- “来两张海边的插画。”
-- “刚才第二张是谁画的？”
-- “再发两张同作者的作品，优先看同一作品的其他页。”
-
-只读查询免费。最近发图查询可以定位插件发过的普通图片，无法识别用户自行上传的陌生图片。
-支持的查询方式和工具列表见[使用指南](docs/usage.md)。
-
-## 开启每日签到
-
-**新安装默认关闭签到，普通取图免费。** 已安装用户升级时保留原有开关。
-
-1. 管理员在「插件配置 → 签到基础」开启签到，按需设置角色名、奖励和背景。
-2. 在「Pixiv 图源与下载」确认每张取图价格。想保留免费取图，请将 `p_coin_cost` 设为 `0`。
-3. 保存并重载插件，同步签到工具。签到卡和月历需要 AstrBot T2I 渲染服务。
-4. 发送 `签到` 或 `/签到` 领取当天奖励，再用 `/签到状态` 查看余额。
-
-| 常用指令 | 用途 |
+| 指令 | 说明 |
 | --- | --- |
-| `/签到帮助` | 查看签到指令帮助图 |
-| `/签到日历` | 查看本月签到日期和获得的金币 |
-| `/签到排行 今日` | 查看当前群的今日榜 |
-| `/签到商店 查看` | 查询好感度加持、主题和背景价格 |
-| `/签到主题 列表` | 查找可预览、购买和切换的主题 |
-| `/刷新背景` | 重新抽取当天在线背景，默认花费 100 金币 |
+| `/签到` | 每日签到，领取金币和好感度（也支持纯文本「签到」） |
+| `/签到状态` | 查看金币、好感度和连签 |
+| `/签到日历 [YYYY-MM]` | 查看个人月度签到日历 |
+| `/签到排行 今日\|月榜\|连签\|累计` | 查看当前群排行 |
+| `/签到商店 查看` | 查看加持、背景刷新和主题价格 |
+| `/签到主题 查看 <编号>` | 免费预览主题 |
+| `/刷新背景` | 付费更换当天签到背景 |
 
-签到按北京时间计算。同一用户每天只领一次奖励，在不同群签到可分别上榜。
-重发 `签到` 可查看当天卡片。生日、称号、成就、历史月份和管理指令见[完整指令表](docs/usage.md)。
+新安装默认关闭全局签到开关，管理员在「插件配置 → 签到基础」开启并重载后生效；可按特别分组单独关闭指定会话的签到。每天按北京时间领取一次奖励，跨群签到可分别上榜不重复发金币。基础金币范围、好感度等级金币加成、连签奖励、背景刷新（默认 100 金币）与主题定价（默认 1500 金币）均可在配置中调整，详见[使用指南](docs/usage.md)。
 
-### 取图怎么收费
+### 签到卡主题
 
-全局和当前会话都允许签到时，`/p`、`/pd`、`/pr` 与模型发图默认每张收 20 金币。
-停用全局签到、在特别分组中关闭签到或把单价设为 0，取图就免费。
+| `04` · 新柳 | `05` · 荷风 |
+| :---: | :---: |
+| ![新柳](templates/checkin_themes/spring/preview.png) | ![荷风](templates/checkin_themes/summer/preview.png) |
+| `06` · 丹枫 | `07` · 寒梅 |
+| ![丹枫](templates/checkin_themes/autumn/preview.png) | ![寒梅](templates/checkin_themes/winter/preview.png) |
 
-- 指令余额不足会停止，模型取图会缩减到可负担的张数。
-- 正常提交和发送超时均计费。超时可能延迟出图，插件不会自动退款或补发。
-- 下载、消息构建失败或其他发送异常不扣对应图片的金币。送达不明时先核对聊天和余额。
+签到卡与月历支持 `省流量`（960×540）、`清晰`（1248×702）和 `极致`（1728×972）三档画质。`/签到主题 查看 <编号>` 可免费看预览，不扣金币、不切换主题。
 
-## 管理中心
+## 管理与配置
 
-从 AstrBot 的 Plugin Pages 打开画境拾珍管理中心。
+### WebUI 插件管理中心
 
-![画境拾珍管理中心界面](Webui.png)
+<div align="center">
+<img src="Webui.png" alt="插件管理中心配置页面" width="100%">
+</div>
 
-| 页面 | 可以做什么 |
+上图为管理中心配置页，使用本地演示数据。
+
+<br>
+
+在 AstrBot Plugin Pages 打开「画境拾珍」管理中心，可查看群排行与 7/30 天趋势、搜索和编辑成员数值、维护全局安全规则与作品黑名单、管理特别分组、导入导出签到备份、清理缓存，并在「插件配置」按 **五个正式分组** 导航或搜索修改配置。设置页可直接查看、修改或清空 Pixiv Token 和代理地址，请仅向可信管理员开放。
+
+### 常用配置
+
+| 配置 | 用法 |
 | --- | --- |
-| 群排行 | 切换群聊和榜单，查看 7 天或 30 天签到趋势 |
-| 成员数值 | 搜索成员，调整金币、好感度、签到天数和加持 |
-| 内容安全 | 维护全局关键词、匹配方式和作品 ID 黑名单 |
-| 特别分组 | 按会话设置额外屏蔽词、R18 和签到开关 |
-| 数据管理 | 导出备份、恢复签到数据、清理临时图片和卡片缓存 |
-| 插件配置 | 修改图源、签到、定价和网络参数 |
+| `preferred_image_source` | 默认 `Lolicon`，可改为 `Pixiv` 优先；无 Token 时只用 Lolicon |
+| `pixiv_refresh_token` | 使用 Pixiv 时填写，保存后需重载 |
+| `max_count` | 单次命令／同条模型消息最多取图张数，默认 `5` |
+| `p_coin_cost` | 每张图片金币，默认 `20`，`0` 免费 |
+| `image_quality` | 默认 `original` 原图，也可选 `large` / `medium` |
+| `auto_downgrade_original_mb` | 图片大小软上限，默认 `10` MiB；超限换作品，`0` 关闭 |
+| `forward_threshold` | 仅 aiocqhttp：`0` 始终合并，默认 `1` 表示超过 1 张合并 |
+| `checkin_card_quality_tier` | 签到卡和日历画质：省流量／清晰／极致，默认省流量 |
+| `lolicon_image_proxy_origins` | Lolicon 图片反代 origin，每行一个，最多 5 个 |
+| `onebot_use_framework_send` | 默认关闭；开启后 aiocqhttp 改走 AstrBot 原生发图 |
+| `network_proxy_url` | 插件出站代理，默认留空直连，支持 HTTP / SOCKS5 |
+| `network_proxy_mode` | 默认「全部走代理」；可选「Lolicon API 不走代理」 |
 
-在目标聊天发送 `/sid`，将返回的完整会话标识（UMO）复制到特别分组。每个会话只能加入一个组。
-R18 默认关闭。全局屏蔽词和作品黑名单对所有会话有效。
+完整字段、生效时机与升级说明见[配置与升级](docs/configuration.md)。
 
-管理中心能查看真实 Token 和代理地址，请只向可信管理员开放。
-恢复备份会覆盖签到数据，安全规则和旧策略归档不会随之恢复。
+### 内容安全
 
-## 升级前
-
-先备份插件配置和数据目录。支持从已完成迁移的 v3.8.0 及以上版本升级。
-更早版本请先阅读[升级基线](docs/configuration.md#升级基线)，再按顺序迁移。
-已有用户可查看 [v4.1.0 版本说明](CHANGELOG.md#v410-2026-12-22) 和[完整更新日志](CHANGELOG.md)。
+在管理中心或插件配置维护全局屏蔽词、匹配方式（宽松／严格）和作品 ID 黑名单；在目标聊天发送 `/sid` 获取完整 UMO 后加入「特别分组」，按会话独立配置「允许 R18」（默认关闭）、「启用签到功能」与分组附加屏蔽词。每个会话只能属于一个分组，全局词与作品黑名单始终生效，规则异常直接拒绝取图。
 
 ## 常见问题
 
-**为什么能收到随机图，却不能看周榜？**
+### QQ 能发文字，但发图约 30 秒后提示超时怎么办？
 
-随机图默认由 Lolicon 提供。请确认已填写 Pixiv Token，保存后重载插件，再试 `/pr 周`。
+若日志同时出现 `retcode=1200`、`NodeIKernelMsgService/sendMsg` 和 `onMsgInfoListUpdate` 超时，请优先升级协议端（参见[运行环境](#运行环境)），或开启 `onebot_use_framework_send` 改用框架原生发图。
 
-**图片下载慢或经常超限怎么办？**
+### 为什么标签搜不到图，而其他账号能搜到？
 
-将普通图片画质从 `original` 调到 `large` 或 `medium`。超限时插件会换候选，保留所选画质。
-如果只有 Lolicon 图片下载失败，可按[配置说明](docs/configuration.md)检查图片反代和出站代理。
+先检查 Token 对应 Pixiv 账号的 **AI 生成作品显示设置**。Lolicon 的 `lolicon_exclude_ai`（默认开启）是独立开关，只控制 Lolicon，不影响 Pixiv 账号设置；两处都不会放宽会话分级与黑名单规则。
 
-**签到有奖励却没有卡片怎么办？**
+### 为什么设置了原图，发出来仍然模糊或频繁换图？
 
-先用 `/签到状态` 核对签到结果，再检查 AstrBot T2I 服务。管理员可用 `/签到管理 预览` 试渲染。
-若协议端报告发送回执超时，请先检查协议端日志，避免连续重复请求。
+插件按 `image_quality` 下载，不自动降档；设为 `original` 且超过软上限（默认 10 MiB，硬上限 50 MiB）时会换作品。可调大 `auto_downgrade_original_mb` 或将画质切到 `large` / `medium`。签到卡画质请调整 `checkin_card_quality_tier`。
 
-## 许可与致谢
+### Lolicon 图片下载失败，反代与出站代理怎么填？
 
-插件采用 [MIT 许可证](LICENSE)。签到卡内置字体来自[霞鹜文楷轻便版](https://github.com/lxgw/LxgwWenKai-Lite)，
-遵循 SIL Open Font License 1.1。感谢 Lolicon、一言和 [pixivpy-async](https://github.com/Mikubill/pixivpy-async)。
+- **反代**：在 `lolicon_image_proxy_origins` 每行填写一个完整 origin（如 `https://i.pixiv.re`，不填路径），最多 5 个，保存后重载。详见[Lolicon 图片反代](docs/configuration.md#lolicon-图片反代)。
+- **出站代理**：在「运行参数」填写 `network_proxy_url`（如 `http://127.0.0.1:10808` 或 `socks5h://127.0.0.1:10808`），代理失败不自动回退直连；容器内 `127.0.0.1` 指向容器自身。详见[配置与升级](docs/configuration.md)。
+
+## 更多文档
+
+| 文档 | 内容 |
+| --- | --- |
+| [使用指南](docs/usage.md) | 全部取图／签到／商店指令、模型工具与管理中心 |
+| [配置与升级](docs/configuration.md) | 五个配置分组、生效时机与 v3.8.0+ 升级基线 |
+| [架构与维护](docs/architecture.md) | 模块分工、安全／去重／送达不变量、T2I 契约与本地验证 |
+| [取图工具 Skill](skills/get-px-image/SKILL.md) | 取图、公开查询、引用反查与同作者联动规则 |
+| [签到工具 Skill](skills/get-px-checkin/SKILL.md) | 签到状态、群排行、商店目录、每日签到与日历规则 |
+| [更新日志](CHANGELOG.md#v410-2026-12-22) | 各版本变化 |
+
+### 依赖
+
+```text
+pixivpy-async
+aiohttp
+aiohttp-socks==0.12.0
+Pillow
+lunar-python
+```
+
+### 致谢
+
+- 默认图片源由 [Lolicon API](https://api.lolicon.app/) 提供
+- Pixiv 图片源基于 [pixivpy-async](https://github.com/Mikubill/pixivpy-async)
+- 管理中心设置页参考 ke mi 的 [PR #27](https://github.com/shitianyaa/astrbot_plugin_get_px/pull/27)，在此基础上整理界面与配置安全边界
+- 作品黑名单缩略图生成基于 [Pillow](https://python-pillow.org/)
+- 签到每日一言由 [Hitokoto API](https://github.com/hitokoto-osc/hitokoto-api) 提供，感谢一言开源社区和公共 API 服务
+- 签到卡片内置字体由 [霞鹜文楷轻便版](https://github.com/lxgw/LxgwWenKai-Lite) 生成，采用 SIL Open Font License 1.1 授权
+- 每日签到设计参考 [zhenxun_bot](https://github.com/zhenxun-org/zhenxun_bot)
+- [PeeGayhub Telegram 表情包系列](https://t.me/addstickers/PeeGayhub)：插件图标借鉴了该系列表情包风格；图标素材由 GPT 生成。
