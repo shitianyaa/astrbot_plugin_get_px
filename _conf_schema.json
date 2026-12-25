@@ -151,61 +151,6 @@
       }
     }
   },
-  "checkin_omnidraw": {
-    "description": "万象画卷联动",
-    "type": "object",
-    "hint": "连接已安装的万象画卷插件，用金币购买/签到领取生图额度。仅在全局签到开启时生效。",
-    "items": {
-      "checkin_omnidraw_link_enabled": {
-        "description": "启用万象画卷联动",
-        "type": "bool",
-        "default": false,
-        "hint": "总开关，默认关闭。开启后才会检测已安装的万象画卷插件，并启用签到商店出售生图额度、签到时发放额度、/签到状态 展示额度等所有联动功能。未开启时所有万象画卷联动一律不生效。"
-      },
-      "checkin_omnidraw_quota_cost": {
-        "description": "生图额度单价",
-        "type": "int",
-        "default": 75,
-        "slider": {
-          "min": 0,
-          "max": 300,
-          "step": 5
-        },
-        "hint": "用户在签到商店购买生图额度时每张的价格；实际花费 = 单价 × 张数。仅在同时安装万象画卷且其启用每日生图限制时可用。设为 0 表示免费。",
-        "condition": {
-          "checkin_omnidraw_link_enabled": true
-        }
-      },
-      "checkin_omnidraw_quota_default": {
-        "description": "生图额度默认购买张数",
-        "type": "int",
-        "default": 1,
-        "slider": {
-          "min": 1,
-          "max": 50,
-          "step": 1
-        },
-        "hint": "用户使用“签到商店 生图”不指定张数时默认购买的张数。",
-        "condition": {
-          "checkin_omnidraw_link_enabled": true
-        }
-      },
-      "checkin_omnidraw_quota_daily_max": {
-        "description": "生图额度每日购买上限",
-        "type": "int",
-        "default": 10,
-        "slider": {
-          "min": 0,
-          "max": 30,
-          "step": 1
-        },
-        "hint": "每人每日通过签到商店最多可购买的生图额度总张数；设为 0 表示不限。签到赠送的额度不受此限制。",
-        "condition": {
-          "checkin_omnidraw_link_enabled": true
-        }
-      }
-    }
-  },
   "checkin_basic": {
     "description": "签到基础",
     "type": "object",

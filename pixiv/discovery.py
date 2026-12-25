@@ -14,9 +14,21 @@ import time
 from astrbot.api import logger
 
 from .catalog import CandidateStream, artwork_record, user_record
-from .query import ArtworkQuery, QUERY_KEYS, QueryError, positive_id
-from .selection import ImageSelection, SELECTION_PARAMETERS
-from .stats import ArtworkStatsClient, STATS_TIMEOUT
+from .safety import (
+    blocked_query_term,
+    read_runtime_options,
+    read_search_options,
+    resolve_content_safety_policy,
+)
+from .client import ArtworkStatsClient, STATS_TIMEOUT
+from .query import (
+    ArtworkQuery,
+    ImageSelection,
+    QUERY_KEYS,
+    QueryError,
+    SELECTION_PARAMETERS,
+    positive_id,
+)
 
 CURSOR_TTL = 600.0
 CURSOR_LIMIT = 128
@@ -47,7 +59,7 @@ class UserStream:
         users = []
         for preview in page.items:
             user = preview.get("user") or {}
-            if user.get("id") and not await self.plugin._blocked_query_term(
+            if user.get("id") and not blocked_query_term(
                 f"{user.get('name', '')} {user.get('account', '')}", self.policy
             ):
                 users.append(user)
@@ -78,7 +90,7 @@ class DiscoveryService:
         self.cursors: OrderedDict[str, CursorState] = OrderedDict()
         self.last_request: dict[str, float] = {}
         self.stats_client = ArtworkStatsClient(
-            proxy_url=plugin._cfg_str("network_proxy_url")
+            proxy_url=read_runtime_options(plugin).network_proxy_url
         )
 
     def clear(self):
@@ -86,14 +98,15 @@ class DiscoveryService:
         self.last_request.clear()
 
     async def binding(self, event, policy):
+        search_opts = read_search_options(self.plugin)
         identity = (
             event.unified_msg_origin,
             event.get_sender_id(),
             policy.cache_identity(),
-            self.plugin._cfg_bool("filter_manga", True),
-            self.plugin._cfg_str("pixiv_refresh_token", ""),
-            self.plugin._cfg_str("preferred_image_source", "Lolicon"),
-            self.plugin._cfg_bool("lolicon_exclude_ai", True),
+            search_opts.filter_manga,
+            search_opts.pixiv_token_fingerprint,
+            search_opts.preferred_source,
+            search_opts.lolicon_exclude_ai,
         )
         return hashlib.sha256(repr(identity).encode()).hexdigest()
 
@@ -113,7 +126,7 @@ class DiscoveryService:
         if event.get_extra(self.RATE_KEY):
             return
         now = time.monotonic()
-        interval = self.plugin._cfg_int("rate_limit_seconds", 3, 0, 60)
+        interval = read_runtime_options(self.plugin).rate_limit_seconds
         sender = event.get_sender_id()
         elapsed = now - self.last_request.get(sender, float("-inf"))
         if interval > elapsed:
@@ -132,7 +145,7 @@ class DiscoveryService:
 
     async def query(self, event, kind, args, timeout):
         try:
-            policy = await self.plugin._content_safety_policy(event)
+            policy = await resolve_content_safety_policy(self.plugin, event)
             binding = await self.binding(event, policy)
             if "cursor" in args:
                 self._cursor(kind, args, binding)
@@ -148,7 +161,7 @@ class DiscoveryService:
             memo[key] = future
             try:
                 budget = min(
-                    timeout, self.plugin._cfg_float("request_timeout", 30.0, 5.0, 120.0)
+                    timeout, read_search_options(self.plugin).request_timeout
                 )
                 deadline = time.monotonic() + budget
                 result = await asyncio.wait_for(
@@ -258,7 +271,7 @@ class DiscoveryService:
                     self.plugin, event, ArtworkQuery(), policy
                 ).client()
                 user = await client.public_user(user_id)
-                blocked = await self.plugin._blocked_query_term(
+                blocked = blocked_query_term(
                     f"{user.get('name', '')} {user.get('account', '')}", policy
                 )
                 return {
@@ -277,7 +290,7 @@ class DiscoveryService:
                 raise QueryError(
                     "invalid_request", "作者关键词需为不含控制字符的短文本。"
                 )
-            if await self.plugin._blocked_query_term(word, policy):
+            if blocked_query_term(word, policy):
                 raise QueryError("filtered", "作者关键词不符合当前内容安全要求。")
             stream = UserStream(self.plugin, event, word.strip(), policy)
         return await self._page(CursorState(binding, kind, stream, limit, include_stats=include_stats))

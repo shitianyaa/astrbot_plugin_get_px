@@ -1,14 +1,7 @@
-import { createSelect, createSwitch, createNumberControl, animateContent, closeOpenSelect } from "./ui.mjs";
+import { element, createSelect, createSwitch, createNumberControl, animateContent, closeOpenSelect } from "./ui.mjs";
 
 const byId = (id) => document.getElementById(id);
 const hasOwn = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
-
-function element(tag, className, text) {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text !== undefined) node.textContent = text;
-  return node;
-}
 
 export function sameSettingValue(left, right) {
   if (Array.isArray(left) && Array.isArray(right)) {
@@ -73,15 +66,6 @@ export function settingsGroupMatches(group, query) {
   if (!needle) return true;
   if (String(group?.label ?? "").toLocaleLowerCase().includes(needle)) return true;
   return filterSettingsFields(group?.fields, needle).length > 0;
-}
-
-/** 每个分组在搜索词下的命中数，导航与自动定位共用同一口径。 */
-export function settingsSearchHits(groups, query) {
-  return (Array.isArray(groups) ? groups : []).map((group) => ({
-    key: group.key,
-    hits: filterSettingsFields(group.fields, query).length,
-    matched: settingsGroupMatches(group, query),
-  }));
 }
 
 /** 搜索时停在命中字段最多的分组；用户手动选组后不再自动跳走。 */

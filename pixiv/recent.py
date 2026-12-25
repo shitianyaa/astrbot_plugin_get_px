@@ -8,6 +8,9 @@ from dataclasses import dataclass, field
 import re
 import time
 
+from .catalog import artwork_record
+from .safety import ContentSafetyPolicy, matched_illustration_term
+
 
 _MAX_SESSIONS = 256
 _MAX_BATCHES_PER_SESSION = 20
@@ -61,6 +64,48 @@ def summarize_sent_artwork(illust: dict, *, index: int) -> dict:
     if type(page_count) is int and page_count > 0:
         summary["page_count"] = page_count
     return summary
+
+
+def recent_candidates(artworks: list[dict], policy: ContentSafetyPolicy):
+    """先过滤缓存摘要；策略变化时必须取得安全的新详情才可返回。"""
+    identity = policy.cache_identity()
+    blocked = set(policy.blacklisted_illust_ids)
+    for cached in artworks:
+        item = cached.copy()
+        previous = item.pop("_safety_identity", None)
+        changed = previous is not None and previous != identity
+        needs_detail = bool(item.pop("needs_detail", False))
+        pid = str(item.get("id") or "").partition(":")[0]
+        if pid and pid in blocked:
+            continue
+        if not needs_detail:
+            summary = {
+                "id": pid,
+                "title": item.get("title", ""),
+                "tags": [
+                    {"name": tag} if isinstance(tag, str) else tag
+                    for tag in (item.get("tags") or [])
+                ],
+            }
+            if matched_illustration_term(summary, policy):
+                continue
+        yield item, needs_detail or changed, changed
+
+
+def with_recent_detail(item: dict, detail: dict) -> dict:
+    """仅更新已复核的公开字段，保留消息中的作品页。"""
+    record = artwork_record(detail)
+    author = record["author"]
+    result = {
+        **item,
+        "title": record["title"],
+        "author": {"id": author["id"], "name": author["name"]},
+        "tags": record["tags"][:_MAX_TAGS_IN_SUMMARY],
+        "source": "pixiv",
+    }
+    if "page_count" in record:
+        result["page_count"] = record["page_count"]
+    return result
 
 
 def _reindex(artworks: list[dict]) -> list[dict]:

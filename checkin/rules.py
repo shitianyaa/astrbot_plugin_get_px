@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, fields
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import hashlib
 import math
 import random
+import re
 from typing import Any, Mapping
 
 from .models import (
@@ -189,6 +190,22 @@ def is_boost_active(profile: CheckinProfile, date_key: str | None = None) -> boo
     return bool(start and until and start <= today <= until)
 
 
+def boost_period(profile: CheckinProfile, date_key: str, days: int) -> tuple[date, date]:
+    """当天已签到则从明天起算；已有加持未结束时续期。"""
+    today = date.fromisoformat(date_key)
+    signed_today = profile.last_checkin_date == date_key
+    requested_start = today + timedelta(days=1 if signed_today else 0)
+    current_until = parse_date(profile.boost_until_date)
+    current_start = parse_date(profile.boost_start_date)
+    if current_until is not None and current_until >= requested_start:
+        start_date = current_start or requested_start
+        until_date = current_until + timedelta(days=days)
+    else:
+        start_date = requested_start
+        until_date = requested_start + timedelta(days=days - 1)
+    return start_date, until_date
+
+
 def boost_remaining_days(profile: CheckinProfile, date_key: str | None = None) -> int:
     today = date.fromisoformat(date_key or _today_key())
     until = parse_date(profile.boost_until_date)
@@ -292,6 +309,71 @@ def calculate_checkin_reward(
     )
 
 
+def build_daily_record(
+    *,
+    profile: CheckinProfile,
+    date_key: str,
+    now: str,
+    username: str,
+    bot_name: str,
+    base_reward: tuple[int, float],
+    reward_settings: CheckinRewardSettings | None = None,
+) -> CheckinRecord:
+    today = date.fromisoformat(date_key)
+    previous_date = parse_date(profile.last_checkin_date)
+    streak_days = (
+        profile.streak_days + 1 if previous_date == today - timedelta(days=1) else 1
+    )
+    base_coins, base_affection = base_reward
+    boost_active = is_boost_active(profile, date_key)
+    policy = (
+        LEGACY_REWARD_SETTINGS
+        if reward_settings is None
+        else reward_settings
+    )
+    reward = calculate_checkin_reward(
+        user_id=profile.user_id,
+        date_key=date_key,
+        base_coins=base_coins,
+        base_affection=base_affection,
+        streak_days=streak_days,
+        affection=profile.affection,
+        boost_active=boost_active,
+        reward_settings=policy,
+    )
+    return CheckinRecord(
+        date_key=date_key,
+        user_id=profile.user_id,
+        username=username,
+        bot_name=bot_name,
+        base_coins=reward.base_coins,
+        bonus_coins=reward.bonus_coins,
+        coins_reward=reward.coins_reward,
+        base_affection=reward.base_affection,
+        bonus_affection=reward.bonus_affection,
+        affection_reward=reward.affection_reward,
+        boost_active=boost_active,
+        boost_multiplier=BOOST_MULTIPLIER if boost_active else 1.0,
+        total_coins_after=profile.coins + reward.coins_reward,
+        total_affection_after=round(profile.affection + reward.affection_reward, 2),
+        total_days_after=profile.total_days + 1,
+        streak_days_after=streak_days,
+        note=daily_note(
+            profile.user_id,
+            date_key,
+            streak_days,
+            milestone=reward.streak_milestone,
+        ),
+        background_mode="",
+        background_source="",
+        background_illust_id="",
+        background_title="",
+        background_author="",
+        created_at=now,
+        updated_at=now,
+    )
+
+
 def recorded_streak_event(record: CheckinRecord) -> bool:
     return bool(
         record.streak_days_after > 0
@@ -331,4 +413,80 @@ def parse_date(value: str) -> date | None:
     try:
         return date.fromisoformat(value)
     except ValueError:
+        return None
+
+
+# ── 生日解析与匹配 ────────────────────────────────────────────────────
+
+def parse_month_day(value: object) -> tuple[int, int] | None:
+    if isinstance(value, Mapping):
+        month = value.get("month") or value.get("birthday_month")
+        day = value.get("day") or value.get("birthday_day")
+        parsed = _valid_pair(month, day)
+        if parsed:
+            return parsed
+        return None
+    numeric_text = ""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        numeric_text = str(int(value))
+        if len(numeric_text) == 8:
+            try:
+                parsed_date = date.fromisoformat(
+                    f"{numeric_text[:4]}-{numeric_text[4:6]}-{numeric_text[6:]}"
+                )
+                return parsed_date.month, parsed_date.day
+            except ValueError:
+                pass
+        if len(numeric_text) == 4:
+            parsed = _valid_pair(numeric_text[:2], numeric_text[2:])
+            if parsed:
+                return parsed
+    if (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and len(numeric_text) in {9, 10}
+    ):
+        try:
+            converted = datetime.fromtimestamp(int(value))
+            return converted.month, converted.day
+        except (OSError, OverflowError, ValueError):
+            return None
+    text = str(value or "").strip()
+    matches = re.findall(r"\d+", text)
+    if len(matches) >= 3:
+        return _valid_pair(matches[-2], matches[-1])
+    if len(matches) == 2:
+        return _valid_pair(matches[0], matches[1])
+    if len(matches) == 1 and len(matches[0]) in {4, 8}:
+        digits = matches[0]
+        return _valid_pair(digits[-4:-2], digits[-2:])
+    return None
+
+def parse_qq_birthday(payload: object) -> tuple[int, int] | None:
+    if not isinstance(payload, Mapping):
+        return None
+    pair = _valid_pair(payload.get("birthday_month"), payload.get("birthday_day"))
+    if pair:
+        return pair
+    for key in ("birthday", "birth", "birthday_info", "profile"):
+        pair = parse_month_day(payload.get(key))
+        if pair:
+            return pair
+    for key in ("data", "baseInfo", "base_info", "simpleInfo", "detail"):
+        nested = payload.get(key)
+        pair = parse_qq_birthday(nested)
+        if pair:
+            return pair
+    return None
+
+def birthday_matches(date_key: str, month: int, day: int) -> bool:
+    current = date.fromisoformat(date_key)
+    return current.month == month and current.day == day
+
+def _valid_pair(month: object, day: object) -> tuple[int, int] | None:
+    try:
+        parsed_month, parsed_day = int(month), int(day)
+        date(2000, parsed_month, parsed_day)
+        return parsed_month, parsed_day
+    except (TypeError, ValueError):
         return None

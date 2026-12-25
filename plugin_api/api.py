@@ -2,32 +2,65 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextlib import contextmanager
 from datetime import datetime
 from io import BytesIO
 import json
 import math
 from pathlib import Path
-import time
+from collections.abc import Sequence
 from typing import Any
 
 from astrbot.api import logger
 from quart import jsonify, request, send_file
 
-try:
-    from ..checkin import load_checkin_snapshot_json
-    from ..pixiv.downloader import cleanup, pick_image_url_exact
-    from ..pixiv.safety import matched_illustration_term, normalize_illust_ids
-    from ..group_safety import TERMS_KEY, IDS_KEY
-    from .web_api_compat import unregister_web_apis
-    from .settings import save_settings, settings_snapshot
-except ImportError:
-    # Direct imports used by the test suite.
-    from checkin import load_checkin_snapshot_json
-    from pixiv.downloader import cleanup, pick_image_url_exact
-    from pixiv.safety import matched_illustration_term, normalize_illust_ids
-    from group_safety import TERMS_KEY, IDS_KEY
-    from plugin_api.web_api_compat import unregister_web_apis
-    from plugin_api.settings import save_settings, settings_snapshot
+from ..pixiv.downloader import cleanup, cleanup_delay, pick_image_url_exact
+from ..pixiv.safety import matched_illustration_term, normalize_illust_ids
+from ..group_safety import TERMS_KEY, IDS_KEY
+from .settings import save_settings, settings_snapshot
+
+
+RegisteredRoute = tuple[str, object, tuple[str, ...]]
+
+def unregister_web_apis(
+    context: Any,
+    owned_routes: Sequence[RegisteredRoute],
+) -> None:
+    """从当前 AstrBot registry 移除本实例拥有的 Web API。"""
+
+    if not owned_routes:
+        return
+
+    registered_web_apis = getattr(context, "registered_web_apis", None)
+    if not isinstance(registered_web_apis, list):
+        raise TypeError(
+            "当前 AstrBot 不提供兼容的 registered_web_apis list，"
+            "无法安全解绑插件 Web API"
+        )
+
+    for registration in registered_web_apis:
+        if not isinstance(registration, tuple) or len(registration) < 3:
+            raise TypeError(
+                "当前 AstrBot registered_web_apis 元素不是 "
+                "(route, handler, methods, ...) tuple"
+            )
+        if not isinstance(registration[2], (list, tuple)):
+            raise TypeError("当前 AstrBot registered_web_apis.methods 不是 list/tuple")
+
+    def is_owned(registration: tuple[object, ...]) -> bool:
+        route, handler, methods = registration[:3]
+        return any(
+            route == owned_route
+            and handler is owned_handler
+            and tuple(methods) == owned_methods
+            for owned_route, owned_handler, owned_methods in owned_routes
+        )
+
+    registered_web_apis[:] = [
+        registration
+        for registration in registered_web_apis
+        if not is_owned(registration)
+    ]
 
 
 class PluginWebApi:
@@ -47,8 +80,24 @@ class PluginWebApi:
         self.internal_error_message = internal_error_message
         self._registered_routes: list[tuple[str, object, tuple[str, ...]]] = []
 
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self.plugin, name)
+    @contextmanager
+    def registering(self):
+        """宿主按路径和方法替换旧路由。同步注册中断时恢复被本实例替换的项。"""
+        registry = getattr(self.plugin.context, "registered_web_apis", None)
+        previous = tuple(registry) if isinstance(registry, list) else ()
+        try:
+            self.register()
+            yield
+        except BaseException:
+            if previous:
+                for i, entry in enumerate(registry):
+                    if not any(entry[1] is handler for _, handler, _ in self._registered_routes):
+                        continue
+                    for old in previous:
+                        if old[0] == entry[0] and old[2] == entry[2] and old not in registry:
+                            registry[i] = old
+                            break
+            raise
 
     def register(self) -> None:
         routes = (
@@ -137,21 +186,29 @@ class PluginWebApi:
         )
         for path, handler, methods, description in routes:
             route = f"/{self.plugin_name}/{path}"
-            self.context.register_web_api(route, handler, methods, description)
             self._registered_routes.append((route, handler, tuple(methods)))
+            self.plugin.context.register_web_api(route, handler, methods, description)
 
     def unregister(self) -> None:
         """移除本实例注册的 Web API 路由。
 
         AstrBot 当前没有公开的 ``unregister_web_api()``；唯一的 registry
-        兼容处理集中在 ``plugin_api.web_api_compat``，避免业务代码散落
+        兼容处理集中在 ``unregister_web_apis``，避免业务代码散落
         AstrBot 内部存储格式假设。
         """
         if not self._registered_routes:
             return
 
-        unregister_web_apis(self.context, tuple(self._registered_routes))
+        unregister_web_apis(self.plugin.context, tuple(self._registered_routes))
         self._registered_routes.clear()
+
+    def _checkin_commands(self):
+        services = getattr(self.plugin, "services", None)
+        if services is None and callable(getattr(self.plugin, "wire_services", None)):
+            services = self.plugin.wire_services()
+        if services is not None and getattr(services, "checkin_commands", None) is not None:
+            return services.checkin_commands
+        raise RuntimeError("签到备份服务尚未初始化")
 
     def internal_error(self, action: str, exc: Exception):
         logger.error(
@@ -302,9 +359,9 @@ class PluginWebApi:
         if service is None:
             return self._unavailable("安全策略尚未初始化")
         try:
-            cfg_bool = getattr(self.plugin, "_cfg_bool", None)
+            checkin_options = getattr(self.plugin, "checkin_options", None)
             global_checkin_enabled = (
-                bool(cfg_bool("checkin_enabled", False)) if callable(cfg_bool) else False
+                bool(checkin_options().enabled) if callable(checkin_options) else False
             )
             return jsonify(
                 {
@@ -408,14 +465,7 @@ class PluginWebApi:
             )
             if illust is not None:
                 await self._try_save_blacklist_thumbnail(illust_id, illust)
-            record = next(
-                (
-                    item
-                    for item in await self.plugin.image_index.list_blacklist_illusts()
-                    if str(item.get("illust_id") or "") == illust_id
-                ),
-                None,
-            )
+            record = await self.plugin.image_index.get_blacklist_illust(illust_id)
             return jsonify({"success": True, "record": record})
         except Exception as exc:
             logger.warning(f"{self.log_prefix} 黑名单已保存，辅助信息更新失败: illust_id={illust_id} error_type={type(exc).__name__}")
@@ -440,9 +490,9 @@ class PluginWebApi:
         temp_path = ""
         try:
             timeout = 30.0
-            cfg_float = getattr(self.plugin, "_cfg_float", None)
-            if callable(cfg_float):
-                timeout = cfg_float("request_timeout", 30.0, 5.0, 120.0)
+            search_options = getattr(self.plugin, "search_options", None)
+            if callable(search_options):
+                timeout = search_options().request_timeout
             temp_path, _ = await downloader.download(
                 url,
                 timeout=timeout,
@@ -537,6 +587,31 @@ class PluginWebApi:
         except Exception as exc:
             return self.internal_error("导出插件数据", exc)
 
+    async def _import_checkin_snapshot(self, snapshot) -> tuple[Path, dict]:
+        # 存储层在同一把锁内先备份再校验导入内容。拒绝无效快照时不能挤掉旧备份。
+        commands = self._checkin_commands()
+
+        def write_rollback(current: dict) -> Path:
+            return commands.write_snapshot_file(
+                current, prefix="checkin-import-backup", prune=False
+            )
+
+        def finish_rollback(path: Path, imported: bool) -> None:
+            if imported:
+                commands.prune_backups(keep=path)
+                return
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning(
+                    f"{self.log_prefix} 无效导入的回滚副本清理失败: "
+                    f"error_type={type(exc).__name__}"
+                )
+
+        return await self.plugin.checkin_store.import_snapshot_with_rollback(
+            snapshot, write_rollback, finish_rollback=finish_rollback
+        )
+
     async def checkin_import(self):
         if self.plugin.checkin_store is None:
             return self._unavailable("签到数据尚未初始化")
@@ -556,26 +631,18 @@ class PluginWebApi:
             filename = str(getattr(upload, "filename", "") or "").strip()
             if Path(filename).suffix.lower() != ".json":
                 return jsonify({"success": False, "error": "只支持 JSON 备份文件"}), 400
-            raw = await self.plugin._read_uploaded_file_bytes(upload)
+            raw = await self._checkin_commands().read_uploaded_file_bytes(upload)
             logger.info(
                 f"{self.log_prefix} 开始导入签到 JSON 备份: "
                 f"size_bytes={len(raw)}"
             )
-            parsed = json.loads(raw.decode("utf-8-sig"))
-            if isinstance(parsed, dict) and parsed.get("kind") == "plugin_data_export":
-                if parsed.get("schema_version") != 1 or parsed.get("plugin_name") != self.plugin_name:
+            snapshot = json.loads(raw.decode("utf-8-sig"))
+            if isinstance(snapshot, dict) and snapshot.get("kind") == "plugin_data_export":
+                if snapshot.get("schema_version") != 1 or snapshot.get("plugin_name") != self.plugin_name:
                     raise ValueError("不支持的插件数据包")
-                # 只恢复签到；安全配置与旧档案均不允许通过导入改变。
-                raw = json.dumps(parsed.get("checkin"), ensure_ascii=False)
-            snapshot = load_checkin_snapshot_json(raw)
-            rollback_path, result = (
-                await self.plugin.checkin_store.import_snapshot_with_rollback(
-                    snapshot,
-                    lambda rollback: self.plugin._write_checkin_snapshot_file(
-                        rollback, prefix="checkin-import-backup"
-                    ),
-                )
-            )
+                # 只恢复签到；安全配置与旧档案不参与导入。
+                snapshot = snapshot.get("checkin")
+            rollback_path, result = await self._import_checkin_snapshot(snapshot)
             logger.info(
                 f"{self.log_prefix} 现有签到数据已备份: "
                 f"file={Path(rollback_path).name!r}"
@@ -700,33 +767,10 @@ class PluginWebApi:
         freed_bytes = 0
         deleted_files = 0
         skipped_active = 0
-        # ponytail: 10 分钟内修改过的临时文件视为活跃下载，跳过避免中断进行中的 /p 请求
-        staleness_threshold = time.time() - 600
-
-        # Clear checkin card cache (rendered JPEGs, never actively in use)
         checkin_cache = getattr(self.plugin, "checkin_cache", None)
-        if checkin_cache and hasattr(checkin_cache, "root") and checkin_cache.root.exists():
-            for p in list(checkin_cache.root.rglob("*")):
-                if p.is_file():
-                    try:
-                        size = p.stat().st_size
-                        p.unlink(missing_ok=True)
-                        freed_bytes += size
-                        deleted_files += 1
-                    except OSError as exc:
-                        logger.debug(
-                            f"{self.log_prefix} 清理卡片缓存跳过文件: "
-                            f"path={p}, error_type={type(exc).__name__}"
-                        )
-            # Remove empty subdirectories
-            for d in sorted(checkin_cache.root.glob("*"), reverse=True):
-                if d.is_dir():
-                    try:
-                        d.rmdir()
-                    except OSError:
-                        pass
+        if checkin_cache is not None:
+            freed_bytes, deleted_files, skipped_active = checkin_cache.clear()
 
-        # Clear temporary downloaded images (skip files modified in last 10 min)
         data_dir = getattr(self.plugin, "data_dir", None)
         tmp_dir = Path(data_dir) / "temp" if data_dir is not None else None
         if tmp_dir is not None and tmp_dir.exists():
@@ -734,10 +778,10 @@ class PluginWebApi:
                 if p.is_file():
                     try:
                         st = p.stat()
-                        if st.st_mtime > staleness_threshold:
+                        if cleanup_delay(st.st_mtime) > 0:
                             skipped_active += 1
                             continue
-                        p.unlink(missing_ok=True)
+                        p.unlink()
                         freed_bytes += st.st_size
                         deleted_files += 1
                     except OSError as exc:

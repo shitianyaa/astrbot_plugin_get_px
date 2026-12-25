@@ -1,758 +1,490 @@
+"""每日结算、商店事务与只读查询。"""
+
 import asyncio
-from contextlib import closing
 import sqlite3
-import tempfile
-import threading
-import unittest
-from pathlib import Path
+from contextlib import closing
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
-from checkin import (
-    BOOST_PRODUCTS,
-    CheckinStore,
-    UnversionedCheckinDatabaseError,
-    affection_level,
-    boost_remaining_days,
-    dump_checkin_snapshot_json,
-    is_boost_active,
-    load_checkin_snapshot_json,
+import pytest
+from PIL import Image
+
+from astrbot_plugin_get_px.checkin import BOOST_PRODUCTS, CheckinStore
+from astrbot_plugin_get_px.checkin.rules import CheckinRewardSettings, calculate_checkin_reward
+from astrbot_plugin_get_px.checkin.models import CHECKIN_THEMES
+from astrbot_plugin_get_px.pixiv.client import PixivPage
+from astrbot_plugin_get_px.pixiv.delivery import DeliveryStatus
+from astrbot_plugin_get_px.pixiv.safety import event_scope
+
+pytestmark = pytest.mark.asyncio
+
+
+async def sign(store, user="10001", group="100", **options):
+    return await store.checkin(
+        user_id=user, username=f"Alice{user}", bot_name="neko", group_id=group, **options
+    )
+
+
+async def test_simultaneous_checkins_award_once_across_connections(store, tmp_path):
+    other = CheckinStore(tmp_path)
+    other.today_key = store.today_key
+    other.now_iso = store.now_iso
+    results = await asyncio.gather(*(sign(db) for db in [store, other] * 4))
+    assert sum(not r.duplicate for r in results) == 1
+    record = results[0].record
+    assert all(r.record == record for r in results)
+    profile = await store.find_profile("10001")
+    assert profile.total_days == profile.streak_days == 1
+    assert profile.coins == record.coins_reward > 0
+    assert profile.affection == record.affection_reward > 0
+    assert await store.list_month_records(user_id="10001", month="2026-06") == [record]
+
+
+async def test_duplicate_skips_reward_recalculation(store, monkeypatch):
+    settings = CheckinRewardSettings(coin_min=88, coin_max=88)
+    first = await sign(store, reward_settings=settings)
+    assert first.record.coins_reward == 88
+    draw = Mock(side_effect=AssertionError("重复签到不应抽取奖励"))
+    monkeypatch.setattr("astrbot_plugin_get_px.checkin.records._daily_base_reward", draw)
+    repeat = await sign(store, reward_settings=object())
+    assert repeat.duplicate and repeat.record == first.record
+    assert repeat.profile == first.profile
+    draw.assert_not_called()
+
+
+async def test_invalid_policy_rolls_back_initial_user_and_presence(store):
+    with pytest.raises(ValueError, match="reward_settings"):
+        await sign(store, reward_settings=object())
+    assert await store.find_profile("10001") is None
+    assert await store.list_checkin_groups() == []
+    assert await store.list_owned_theme_ids("10001") == ()
+
+
+async def test_streak_continues_across_month_and_resets_on_gap(store):
+    progress = []
+    for day in ("06-30", "07-01", "07-02", "07-04"):
+        store.date_key = f"2026-{day}"
+        result = await sign(store)
+        progress.append(result.profile.streak_days)
+    assert progress == [1, 2, 3, 1]
+    assert result.profile.total_days == 4
+    july = await store.list_month_records(user_id="10001", month="2026-07")
+    assert [r.date_key for r in july] == ["2026-07-01", "2026-07-02", "2026-07-04"]
+
+
+@pytest.mark.parametrize(
+    "affection,steps",
+    [(0, 0), (9.99, 0), (10, 1), (29.99, 1), (30, 2), (69.99, 2), (70, 3), (139.99, 3), (140, 4)],
 )
-from checkin.background import (
-    filter_illusts_by_aspect_ratio,
-    illust_aspect_ratio,
-    parse_aspect_ratio,
-)
-
-
-class FrozenCheckinStore(CheckinStore):
-    def __init__(self, data_dir: Path | str, *, date_key: str = "2026-05-26"):
-        self.date_key = date_key
-        super().__init__(data_dir)
-
-    def today_key(self) -> str:
-        return self.date_key
-
-    def now_iso(self) -> str:
-        return f"{self.date_key}T12:00:00+08:00"
-
-
-class RacingCheckinStore(FrozenCheckinStore):
-    def __init__(self, data_dir: Path | str, *, date_key: str = "2026-05-26"):
-        self.content_barrier: threading.Barrier | None = None
-        super().__init__(data_dir, date_key=date_key)
-
-    def _row_to_record(self, row):
-        record = CheckinStore._row_to_record(row)
-        if (
-            self.content_barrier is not None
-            and record.greeting_source == "local"
-            and record.greeting == "Local greeting"
-        ):
-            self.content_barrier.wait(timeout=5)
-        return record
-
-
-class CheckinStoreTest(unittest.IsolatedAsyncioTestCase):
-    async def test_list_month_records_returns_only_target_month_in_date_order(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = FrozenCheckinStore(tmp, date_key="2026-07-31")
-            await store.checkin(user_id="10001", username="Alice", bot_name="neko")
-            store.date_key = "2026-08-02"
-            await store.checkin(user_id="10001", username="Alice", bot_name="neko")
-            store.date_key = "2026-08-05"
-            await store.checkin(user_id="10001", username="Alice", bot_name="neko")
-
-            records = await store.list_month_records(user_id="10001", month="2026-08")
-
-            self.assertEqual(
-                [record.date_key for record in records],
-                ["2026-08-02", "2026-08-05"],
-            )
-
-    async def test_list_month_records_accepts_empty_user_without_creating_profile(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = FrozenCheckinStore(tmp, date_key="2026-08-05")
-
-            records = await store.list_month_records(user_id="", month="2026-08")
-
-            self.assertEqual(records, [])
-            self.assertIsNone(await store.find_profile(""))
-
-    async def test_list_month_records_rejects_invalid_and_future_months(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = FrozenCheckinStore(tmp, date_key="2026-08-05")
-            for month in (
-                "", "2026-8", "2026-13", "2026-02-30", "2026-08-01", "2026/08", "2026-09"
-            ):
-                with self.subTest(month=month):
-                    with self.assertRaisesRegex(ValueError, "month"):
-                        await store.list_month_records(user_id="10001", month=month)
-
-    async def test_unversioned_nonempty_database_is_rejected(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            database_path = Path(tmp) / "checkin.sqlite3"
-            with closing(sqlite3.connect(database_path)) as conn:
-                conn.execute("CREATE TABLE obsolete_data (value TEXT)")
-                conn.commit()
-
-            with self.assertRaises(UnversionedCheckinDatabaseError):
-                CheckinStore(tmp)
-
-    async def test_first_checkin_rewards_and_records_global_user_state(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = FrozenCheckinStore(tmp)
-
-            result = await store.checkin(
-                user_id="10001",
-                username="tester",
-                bot_name="neko",
-            )
-
-            self.assertFalse(result.duplicate)
-            self.assertIsNotNone(result.record)
-            self.assertGreaterEqual(result.record.coins_reward, 50)
-            self.assertLessEqual(result.record.coins_reward, 100)
-            self.assertGreaterEqual(result.record.affection_reward, 0.50)
-            self.assertLessEqual(result.record.affection_reward, 1.20)
-            self.assertEqual(result.profile.total_days, 1)
-            self.assertEqual(result.profile.streak_days, 1)
-            self.assertEqual(result.profile.last_checkin_date, "2026-05-26")
-
-    async def test_duplicate_checkin_returns_existing_record_without_penalty(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = FrozenCheckinStore(tmp)
-            first = await store.checkin(
-                user_id="10001",
-                username="tester",
-                bot_name="neko",
-            )
-
-            duplicate = await store.checkin(
-                user_id="10001",
-                username="tester",
-                bot_name="neko",
-            )
-
-            self.assertTrue(duplicate.duplicate)
-            self.assertEqual(duplicate.record, first.record)
-            self.assertEqual(duplicate.profile, first.profile)
-            self.assertEqual(duplicate.penalty_amount, 0)
-            self.assertEqual(duplicate.penalty_total_today, 0)
-
-    async def test_repeated_duplicate_checkins_never_change_affection(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = FrozenCheckinStore(tmp)
-            first = await store.checkin(
-                user_id="10001", username="tester", bot_name="neko"
-            )
-
-            last = None
-            for _ in range(10):
-                last = await store.checkin(
-                    user_id="10001",
-                    username="tester",
-                    bot_name="neko",
-                )
-
-            self.assertIsNotNone(last)
-            self.assertEqual(last.profile, first.profile)
-            self.assertEqual(last.record, first.record)
-            self.assertEqual(last.penalty_total_today, 0)
-            self.assertEqual(last.penalty_amount, 0)
-
-    async def test_record_content_persists_once_and_only_local_can_upgrade_to_ai(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = FrozenCheckinStore(tmp)
-            checked = await store.checkin(
-                user_id="10001", username="tester", bot_name="neko"
-            )
-            self.assertEqual(checked.record.greeting_source, "local")
-            self.assertEqual(checked.record.template_version, "default:1")
-
-            local = await store.update_record_content(
-                user_id="10001",
-                date_key="2026-05-26",
-                event_key="summer",
-                event_label="Summer Day",
-                greeting="Local greeting",
-                greeting_source="local",
-                secondary_note="Local note",
-                template_version="default:1",
-            )
-            ignored_local = await store.update_record_content(
-                user_id="10001",
-                date_key="2026-05-26",
-                event_key="other",
-                event_label="Other",
-                greeting="Other local greeting",
-                greeting_source="local",
-                secondary_note="Other note",
-                template_version="default:2",
-            )
-            self.assertEqual(ignored_local, local)
-
-            ai = await store.update_record_content(
-                user_id="10001",
-                date_key="2026-05-26",
-                event_key="summer",
-                event_label="Summer Day",
-                greeting="AI greeting",
-                greeting_source="ai",
-                secondary_note="AI note",
-                template_version="default:1",
-            )
-            self.assertEqual(ai.greeting, "AI greeting")
-            self.assertEqual(ai.greeting_source, "ai")
-            self.assertEqual(ai.secondary_note, "AI note")
-
-            ignored_ai = await store.update_record_content(
-                user_id="10001",
-                date_key="2026-05-26",
-                event_key="changed",
-                event_label="Changed",
-                greeting="Second AI greeting",
-                greeting_source="ai",
-                secondary_note="Changed note",
-                template_version="default:2",
-            )
-            self.assertEqual(ignored_ai, ai)
-
-    async def test_competing_ai_upgrades_write_once_and_return_winning_record(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            first_store = RacingCheckinStore(tmp)
-            second_store = RacingCheckinStore(tmp)
-            await first_store.checkin(
-                user_id="10001", username="tester", bot_name="neko"
-            )
-            await first_store.update_record_content(
-                user_id="10001",
-                date_key="2026-05-26",
-                event_key="summer",
-                event_label="Summer Day",
-                greeting="Local greeting",
-                greeting_source="local",
-                secondary_note="Local note",
-                template_version="default:1",
-            )
-            with closing(sqlite3.connect(Path(tmp) / "checkin.sqlite3")) as conn:
-                conn.execute(
-                    "CREATE TABLE content_update_audit (greeting TEXT NOT NULL)"
-                )
-                conn.execute(
-                    """
-                    CREATE TRIGGER audit_ai_content_update
-                    AFTER UPDATE OF greeting_source ON checkin_records
-                    WHEN NEW.greeting_source = 'ai'
-                    BEGIN
-                        INSERT INTO content_update_audit (greeting)
-                        VALUES (NEW.greeting);
-                    END
-                    """
-                )
-                conn.commit()
-
-            barrier = threading.Barrier(2)
-            first_store.content_barrier = barrier
-            second_store.content_barrier = barrier
-            first_result, second_result = await asyncio.gather(
-                first_store.update_record_content(
-                    user_id="10001",
-                    date_key="2026-05-26",
-                    event_key="summer",
-                    event_label="Summer Day",
-                    greeting="First AI greeting",
-                    greeting_source="ai",
-                    secondary_note="First AI note",
-                    template_version="default:1",
-                ),
-                second_store.update_record_content(
-                    user_id="10001",
-                    date_key="2026-05-26",
-                    event_key="summer",
-                    event_label="Summer Day",
-                    greeting="Second AI greeting",
-                    greeting_source="ai",
-                    secondary_note="Second AI note",
-                    template_version="default:1",
-                ),
-            )
-            first_store.content_barrier = None
-            second_store.content_barrier = None
-
-            final_record = await first_store.get_today_record("10001")
-            with closing(sqlite3.connect(Path(tmp) / "checkin.sqlite3")) as conn:
-                audit_count = conn.execute(
-                    "SELECT COUNT(*) FROM content_update_audit"
-                ).fetchone()[0]
-
-            self.assertEqual(audit_count, 1)
-            self.assertEqual(first_result, final_record)
-            self.assertEqual(second_result, final_record)
-            self.assertIn(
-                final_record.greeting,
-                {"First AI greeting", "Second AI greeting"},
-            )
-
-    async def test_record_content_rejects_invalid_greeting_source(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = FrozenCheckinStore(tmp)
-            checked = await store.checkin(
-                user_id="10001", username="tester", bot_name="neko"
-            )
-
-            with self.assertRaisesRegex(ValueError, "greeting_source"):
-                await store.update_record_content(
-                    user_id="10001",
-                    date_key="2026-05-26",
-                    event_key="summer",
-                    event_label="Summer Day",
-                    greeting="Remote greeting",
-                    greeting_source="remote",
-                    secondary_note="Remote note",
-                    template_version="default:1",
-                )
-
-            self.assertEqual(await store.get_today_record("10001"), checked.record)
-
-    async def test_hitokoto_can_upgrade_local_content_once(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = FrozenCheckinStore(tmp)
-            await store.checkin(user_id="10001", username="tester", bot_name="neko")
-            await store.update_record_content(
-                user_id="10001",
-                date_key="2026-05-26",
-                event_key="normal",
-                event_label="",
-                greeting="Local greeting",
-                greeting_source="local",
-                secondary_note="",
-                template_version="default:1",
-            )
-
-            remote = await store.update_record_content(
-                user_id="10001",
-                date_key="2026-05-26",
-                event_key="normal",
-                event_label="",
-                greeting="Hitokoto greeting",
-                greeting_source="hitokoto",
-                greeting_attribution="毛不易 · 芬芳一生",
-                secondary_note="",
-                template_version="default:1",
-            )
-
-            self.assertEqual(remote.greeting_source, "hitokoto")
-            self.assertEqual(remote.greeting, "Hitokoto greeting")
-            self.assertEqual(remote.greeting_attribution, "毛不易 · 芬芳一生")
-
-    async def test_hitokoto_greeting_can_be_refreshed_without_reopening_upgrade(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = FrozenCheckinStore(tmp)
-            await store.checkin(user_id="10001", username="tester", bot_name="neko")
-            await store.update_record_content(
-                user_id="10001",
-                date_key="2026-05-26",
-                event_key="normal",
-                event_label="",
-                greeting="First greeting",
-                greeting_source="local",
-                secondary_note="",
-                template_version="default:1",
-            )
-            refreshed = await store.refresh_record_greeting(
-                user_id="10001",
-                date_key="2026-05-26",
-                greeting="Second greeting",
-                greeting_source="hitokoto",
-                greeting_attribution="作者 · 来源",
-            )
-
-            self.assertEqual(refreshed.greeting, "Second greeting")
-            self.assertEqual(refreshed.greeting_attribution, "作者 · 来源")
-
-    async def test_empty_ai_update_cannot_reopen_local_content_transition(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = FrozenCheckinStore(tmp)
-            await store.checkin(user_id="10001", username="tester", bot_name="neko")
-            local = await store.update_record_content(
-                user_id="10001",
-                date_key="2026-05-26",
-                event_key="summer",
-                event_label="Summer Day",
-                greeting="Local greeting",
-                greeting_source="local",
-                secondary_note="Local note",
-                template_version="default:1",
-            )
-
-            empty_ai = await store.update_record_content(
-                user_id="10001",
-                date_key="2026-05-26",
-                event_key="",
-                event_label="",
-                greeting="",
-                greeting_source="ai",
-                secondary_note="",
-                template_version="default:1",
-            )
-            later_local = await store.update_record_content(
-                user_id="10001",
-                date_key="2026-05-26",
-                event_key="changed",
-                event_label="Changed",
-                greeting="Changed local greeting",
-                greeting_source="local",
-                secondary_note="Changed local note",
-                template_version="default:1",
-            )
-
-            self.assertEqual(empty_ai, local)
-            self.assertEqual(later_local, local)
-
-    async def test_empty_ai_record_can_be_filled_by_local(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = FrozenCheckinStore(tmp)
-            await store.checkin(user_id="10001", username="tester", bot_name="neko")
-            with closing(sqlite3.connect(Path(tmp) / "checkin.sqlite3")) as conn:
-                conn.execute(
-                    """
-                    UPDATE checkin_records
-                    SET greeting_source = 'ai'
-                    WHERE user_id = ? AND date_key = ?
-                    """,
-                    ("10001", "2026-05-26"),
-                )
-                conn.commit()
-
-            result = await store.update_record_content(
-                user_id="10001",
-                date_key="2026-05-26",
-                event_key="summer",
-                event_label="Summer Day",
-                greeting="Local greeting",
-                greeting_source="local",
-                secondary_note="Local note",
-                template_version="default:1",
-            )
-
-            self.assertEqual(result.greeting_source, "local")
-            self.assertEqual(result.greeting, "Local greeting")
-
-    async def test_nonempty_ai_record_cannot_be_overwritten_by_local(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = FrozenCheckinStore(tmp)
-            await store.checkin(user_id="10001", username="tester", bot_name="neko")
-            with closing(sqlite3.connect(Path(tmp) / "checkin.sqlite3")) as conn:
-                conn.execute(
-                    """
-                    UPDATE checkin_records
-                    SET greeting_source = 'ai', greeting = 'AI generated'
-                    WHERE user_id = ? AND date_key = ?
-                    """,
-                    ("10001", "2026-05-26"),
-                )
-                conn.commit()
-
-            result = await store.update_record_content(
-                user_id="10001",
-                date_key="2026-05-26",
-                event_key="summer",
-                event_label="Summer Day",
-                greeting="Local greeting",
-                greeting_source="local",
-                secondary_note="Local note",
-                template_version="default:1",
-            )
-
-            self.assertEqual(result.greeting_source, "ai")
-            self.assertEqual(result.greeting, "AI generated")
-
-    async def test_streak_continues_by_beijing_date_and_resets_after_gap(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = FrozenCheckinStore(tmp, date_key="2026-05-26")
-            day1 = await store.checkin(
-                user_id="10001", username="tester", bot_name="neko"
-            )
-            store.date_key = "2026-05-27"
-            day2 = await store.checkin(
-                user_id="10001", username="tester", bot_name="neko"
-            )
-            store.date_key = "2026-05-29"
-            day4 = await store.checkin(
-                user_id="10001", username="tester", bot_name="neko"
-            )
-
-            self.assertEqual(day1.profile.streak_days, 1)
-            self.assertEqual(day2.profile.streak_days, 2)
-            self.assertEqual(day4.profile.streak_days, 1)
-            self.assertEqual(day4.profile.total_days, 3)
-
-    async def test_buy_boost_after_checkin_starts_tomorrow(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = FrozenCheckinStore(tmp, date_key="2026-05-26")
-            for day in range(26, 30):
-                store.date_key = f"2026-05-{day}"
-                await store.checkin(
-                    user_id="10001",
-                    username="tester",
-                    bot_name="neko",
-                )
-            profile = await store.get_profile("10001")
-            self.assertGreaterEqual(profile.coins, BOOST_PRODUCTS[1])
-
-            bought = await store.purchase_boost(user_id="10001", days=1)
-
-            self.assertTrue(bought.success)
-            self.assertFalse(is_boost_active(bought.profile, "2026-05-29"))
-            self.assertTrue(is_boost_active(bought.profile, "2026-05-30"))
-            self.assertEqual(boost_remaining_days(bought.profile, "2026-05-30"), 1)
-
-    async def test_affection_level_thresholds(self):
-        self.assertEqual(affection_level(-0.01)["name"], "排斥")
-        self.assertEqual(affection_level(0)["name"], "陌生")
-        self.assertEqual(affection_level(10)["name"], "熟悉")
-        self.assertEqual(affection_level(30)["name"], "亲近")
-        self.assertEqual(affection_level(70)["name"], "信赖")
-        self.assertEqual(affection_level(140)["name"], "挚友")
-
-    async def test_export_import_round_trip_preserves_profile_and_records(self):
-        with (
-            tempfile.TemporaryDirectory() as src_tmp,
-            tempfile.TemporaryDirectory() as dst_tmp,
-        ):
-            source = FrozenCheckinStore(src_tmp, date_key="2026-05-26")
-            for day in range(26, 30):
-                source.date_key = f"2026-05-{day}"
-                await source.checkin(
-                    user_id="10001",
-                    username="tester",
-                    bot_name="neko",
-                )
-            purchase = await source.purchase_boost(user_id="10001", days=1)
-            self.assertTrue(purchase.success)
-            await source.update_record_background(
-                user_id="10001",
-                date_key="2026-05-29",
-                mode="pixiv_daily",
-                source="search:blue_archive",
-                illust_id="445566",
-                title="Blue Sky",
-                author="Someone",
-            )
-            await source.update_record_content(
-                user_id="10001",
-                date_key="2026-05-29",
-                event_key="summer",
-                event_label="Summer Day",
-                greeting="Local welcome",
-                greeting_source="local",
-                secondary_note="Local note",
-                template_version="default:1",
-            )
-            await source.update_record_content(
-                user_id="10001",
-                date_key="2026-05-29",
-                event_key="summer",
-                event_label="Summer Day",
-                greeting="Welcome back",
-                greeting_source="ai",
-                secondary_note="Stay hydrated",
-                template_version="default:1",
-            )
-
-            snapshot = await source.export_snapshot()
-            self.assertEqual(snapshot["schema_version"], 7)
-            serialized = dump_checkin_snapshot_json(snapshot)
-            restored = load_checkin_snapshot_json(serialized.encode("utf-8"))
-
-            target = FrozenCheckinStore(dst_tmp, date_key="2026-05-29")
-            summary = await target.import_snapshot(restored)
-            profile = await target.get_profile("10001")
-            record = await target.get_today_record("10001")
-
-            self.assertEqual(summary["users"], 1)
-            self.assertEqual(summary["records"], 4)
-            self.assertEqual(profile.total_days, 4)
-            self.assertEqual(profile.last_checkin_date, "2026-05-29")
-            self.assertEqual(profile.boost_start_date, "2026-05-30")
-            self.assertEqual(profile.boost_until_date, "2026-05-30")
-            self.assertIsNotNone(record)
-            self.assertEqual(record.background_mode, "pixiv_daily")
-            self.assertEqual(record.background_source, "search:blue_archive")
-            self.assertEqual(record.background_illust_id, "445566")
-            self.assertEqual(record.background_title, "Blue Sky")
-            self.assertEqual(record.background_author, "Someone")
-            self.assertEqual(record.event_key, "summer")
-            self.assertEqual(record.event_label, "Summer Day")
-            self.assertEqual(record.greeting, "Welcome back")
-            self.assertEqual(record.greeting_source, "ai")
-            self.assertEqual(record.secondary_note, "Stay hydrated")
-            self.assertEqual(record.template_version, "default:1")
-
-    async def test_unsupported_snapshot_version_is_rejected(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = FrozenCheckinStore(tmp, date_key="2026-05-26")
-            await store.checkin(user_id="20002", username="source", bot_name="neko")
-            snapshot = await store.export_snapshot()
-            snapshot["schema_version"] = 5
-
-            with self.assertRaisesRegex(ValueError, "不支持的签到备份版本"):
-                dump_checkin_snapshot_json(snapshot)
-
-    async def test_snapshot_rejects_invalid_greeting_source(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = FrozenCheckinStore(tmp, date_key="2026-05-26")
-            await store.checkin(user_id="20002", username="source", bot_name="neko")
-            snapshot = await store.export_snapshot()
-            snapshot["records"][0]["greeting_source"] = "remote"
-
-            with self.assertRaisesRegex(ValueError, "greeting_source"):
-                load_checkin_snapshot_json(
-                    dump_checkin_snapshot_json(snapshot).encode("utf-8")
-                )
-
-    async def test_import_overwrites_existing_data(self):
-        with (
-            tempfile.TemporaryDirectory() as src_tmp,
-            tempfile.TemporaryDirectory() as dst_tmp,
-        ):
-            source = FrozenCheckinStore(src_tmp, date_key="2026-05-26")
-            await source.checkin(user_id="20002", username="source", bot_name="neko")
-            snapshot = await source.export_snapshot()
-
-            target = FrozenCheckinStore(dst_tmp, date_key="2026-05-26")
-            await target.checkin(user_id="10001", username="target", bot_name="neko")
-            await target.import_snapshot(snapshot)
-
-            old_profile = await target.get_profile("10001")
-            new_profile = await target.get_profile("20002")
-            self.assertEqual(old_profile.total_days, 0)
-            self.assertEqual(new_profile.total_days, 1)
-            self.assertIsNotNone(await target.get_today_record("20002"))
-            self.assertIsNone(await target.get_today_record("10001"))
-
-    async def test_import_rejects_invalid_snapshot_without_mutating_data(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = FrozenCheckinStore(tmp, date_key="2026-05-26")
-            await store.checkin(user_id="10001", username="tester", bot_name="neko")
-            before = await store.export_snapshot()
-
-            with self.assertRaisesRegex(ValueError, "不支持的签到备份版本"):
-                await store.import_snapshot(
-                    {
-                        **before,
-                        "schema_version": 999,
-                    }
-                )
-
-            after = await store.export_snapshot()
-            self.assertEqual(after, before)
-
-    async def test_import_rolls_back_when_rows_conflict(self):
-        with (
-            tempfile.TemporaryDirectory() as src_tmp,
-            tempfile.TemporaryDirectory() as dst_tmp,
-        ):
-            source = FrozenCheckinStore(src_tmp, date_key="2026-05-26")
-            await source.checkin(user_id="20002", username="source", bot_name="neko")
-            snapshot = await source.export_snapshot()
-            snapshot["records"].append(dict(snapshot["records"][0]))
-
-            target = FrozenCheckinStore(dst_tmp, date_key="2026-05-26")
-            await target.checkin(user_id="10001", username="target", bot_name="neko")
-            before = await target.export_snapshot()
-
-            with self.assertRaises(ValueError):
-                await target.import_snapshot(snapshot)
-
-            after = await target.export_snapshot()
-            self.assertEqual(after, before)
-
-    async def test_import_rejects_orphan_record_without_mutating_data(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = FrozenCheckinStore(tmp, date_key="2026-05-26")
-            await store.checkin(user_id="10001", username="target", bot_name="neko")
-            before = await store.export_snapshot()
-            invalid = {**before, "users": []}
-
-            with self.assertRaisesRegex(ValueError, "user_themes\\[0\\].*user_id"):
-                await store.import_snapshot(invalid)
-
-            self.assertEqual(await store.export_snapshot(), before)
-
-    async def test_import_rejects_duplicate_user_id_without_mutating_data(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = FrozenCheckinStore(tmp, date_key="2026-05-26")
-            await store.checkin(user_id="10001", username="target", bot_name="neko")
-            before = await store.export_snapshot()
-            invalid = {
-                **before,
-                "users": [*before["users"], dict(before["users"][0])],
-            }
-
-            with self.assertRaisesRegex(ValueError, "users\\[1\\].*user_id"):
-                await store.import_snapshot(invalid)
-
-            self.assertEqual(await store.export_snapshot(), before)
-
-    async def test_import_rejects_duplicate_record_key_without_mutating_data(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = FrozenCheckinStore(tmp, date_key="2026-05-26")
-            await store.checkin(user_id="10001", username="target", bot_name="neko")
-            before = await store.export_snapshot()
-            invalid = {
-                **before,
-                "records": [*before["records"], dict(before["records"][0])],
-            }
-
-            with self.assertRaisesRegex(ValueError, "records\\[1\\] duplicate"):
-                await store.import_snapshot(invalid)
-
-            self.assertEqual(await store.export_snapshot(), before)
-
-
-class CheckinBackgroundTest(unittest.TestCase):
-    def test_parse_aspect_ratio_accepts_common_formats(self):
-        self.assertAlmostEqual(parse_aspect_ratio("2.2:1"), 2.2)
-        self.assertAlmostEqual(parse_aspect_ratio("16/9"), 16 / 9)
-        self.assertAlmostEqual(parse_aspect_ratio("3 x 4"), 0.75)
-        self.assertAlmostEqual(parse_aspect_ratio("1.777"), 1.777)
-
-    def test_parse_aspect_ratio_rejects_invalid_values(self):
-        self.assertEqual(parse_aspect_ratio(""), 0.0)
-        self.assertEqual(parse_aspect_ratio("abc"), 0.0)
-        self.assertEqual(parse_aspect_ratio("16:0"), 0.0)
-        self.assertEqual(parse_aspect_ratio("-1"), 0.0)
-
-    def test_filter_illusts_by_aspect_ratio_uses_top_level_dimensions(self):
-        illusts = [
-            {"id": "wide", "width": 2200, "height": 1000},
-            {"id": "square", "width": 1000, "height": 1000},
-            {"id": "portrait", "width": 900, "height": 1200},
-        ]
-
-        filtered = filter_illusts_by_aspect_ratio(illusts, 2.2, 0.05)
-
-        self.assertEqual([illust["id"] for illust in filtered], ["wide"])
-
-    def test_filter_illusts_by_aspect_ratio_respects_tolerance(self):
-        illusts = [
-            {"id": "near", "width": 1920, "height": 1080},
-            {"id": "far", "width": 1000, "height": 1000},
-        ]
-
-        strict = filter_illusts_by_aspect_ratio(illusts, 16 / 9, 0.0)
-        relaxed = filter_illusts_by_aspect_ratio(illusts, 2.0, 0.15)
-
-        self.assertEqual([illust["id"] for illust in strict], ["near"])
-        self.assertEqual([illust["id"] for illust in relaxed], ["near"])
-
-    def test_unknown_dimensions_do_not_match_limited_ratio(self):
-        self.assertEqual(illust_aspect_ratio({"id": "unknown"}), 0.0)
-        self.assertEqual(
-            filter_illusts_by_aspect_ratio([{"id": "unknown"}], 2.2, 0.15),
-            [],
+async def test_affection_uses_preaward_level_and_streak_subtotal(affection, steps):
+    reward = calculate_checkin_reward(
+        user_id="u",
+        date_key="2026-01-07",
+        base_coins=80,
+        base_affection=0.5,
+        streak_days=7,
+        affection=affection,
+        boost_active=True,
+        reward_settings=CheckinRewardSettings(),
+    )
+    assert reward.coins_reward == 90 + 90 * steps * 5 // 100
+    assert reward.affection_reward == 1.2
+
+
+async def test_grouped_settings_cap_streak_and_persist_milestone(plugin, event_factory, store):
+    plugin.config["checkin_basic"].update(
+        checkin_coin_min=80,
+        checkin_coin_max=80,
+        streak={
+            "checkin_streak_step_days": 2,
+            "checkin_streak_coin_bonus": 7,
+            "checkin_streak_coin_bonus_max": 10,
+        },
+    )
+    rewards = []
+    for day in range(21, 25):
+        store.date_key = f"2026-06-{day}"
+        result = await plugin.services.checkin_service.settle_checkin(event_factory(), "10001", "neko")
+        rewards.append(result.record.coins_reward)
+    assert rewards == [80, 87, 87, 90]
+    assert "连续 4 天" in result.record.note
+    plugin.config["checkin_basic"]["streak"].clear()
+    assert (await sign(store)).record.note == result.record.note
+
+
+async def test_spend_and_refund_new_user_also_owns_default_theme(store):
+    credit = await store.add_coins(user_id="new", amount=40)
+    assert credit.success and credit.profile.coins == 40
+    assert await store.list_owned_theme_ids("new") == ("default",)
+    spends = await asyncio.gather(*(store.spend_coins(user_id="new", cost=30) for _ in range(2)))
+    assert sum(s.success for s in spends) == 1
+    assert (await store.find_profile("new")).coins == 10
+    refund = await store.add_coins(user_id="new", amount=30)
+    assert refund.cost == 30 and refund.profile.coins == 40
+    assert await store.list_owned_theme_ids("new") == ("default",)
+
+
+@pytest.mark.parametrize("amount", [0, -1, True, 1.5])
+async def test_invalid_refund_creates_no_profile(store, amount):
+    with pytest.raises(ValueError):
+        await store.add_coins(user_id="new", amount=amount)
+    assert await store.find_profile("new") is None
+
+
+@pytest.mark.parametrize("days", [1, 3, 7])
+@pytest.mark.parametrize("signed", [False, True])
+async def test_boost_uses_single_transaction_and_correct_start(store, monkeypatch, days, signed):
+    if signed:
+        await sign(store)
+    before = await store.add_coins(user_id="10001", amount=BOOST_PRODUCTS[days])
+    connect = Mock(wraps=store._connect)
+    monkeypatch.setattr(store, "_connect", connect)
+    purchase = await store.purchase_boost(user_id="10001", days=days)
+    connect.assert_called_once_with()
+    assert purchase.success and purchase.cost == BOOST_PRODUCTS[days]
+    assert purchase.profile.coins == before.profile.coins - purchase.cost
+    start = 25 if signed else 24
+    assert purchase.profile.boost_start_date == f"2026-06-{start}"
+    assert purchase.profile == await store.find_profile("10001")
+    if signed:
+        record = await store.get_today_record("10001")
+        assert record.total_coins_after == purchase.profile.coins and not record.boost_active
+    store.date_key = purchase.profile.boost_start_date
+    assert (await sign(store)).record.boost_active
+
+
+async def test_boost_second_write_failure_rolls_back_wallet_and_dates(store):
+    await store.add_coins(user_id="10001", amount=BOOST_PRODUCTS[3])
+    before = await sign(store)
+    with closing(store._connect()) as conn:
+        conn.execute("""
+            CREATE TRIGGER fail_record BEFORE UPDATE ON checkin_records
+            BEGIN SELECT RAISE(ABORT, 'record failure'); END
+        """)
+        conn.commit()
+    with pytest.raises(sqlite3.IntegrityError, match="record failure"):
+        await store.purchase_boost(user_id="10001", days=3)
+    assert await store.find_profile("10001") == before.profile
+    assert await store.get_today_record("10001") == before.record
+
+
+@pytest.mark.parametrize("price", [0, 1500])
+async def test_theme_requires_ownership_even_if_free(store, price):
+    await store.add_coins(user_id="10001", amount=1500)
+    before = await sign(store)
+    with pytest.raises(ValueError):
+        await store.select_theme(user_id="10001", theme_id="blue")
+    first = await store.purchase_theme(user_id="10001", theme_id="blue", cost=price)
+    assert first.success and not first.already_owned
+    assert first.profile.coins == before.profile.coins - price
+    assert await store.list_owned_theme_ids("10001") == ("default", "blue")
+    again = await store.purchase_theme(user_id="10001", theme_id="blue", cost=price)
+    assert again.already_owned
+    record = await store.get_today_record("10001")
+    assert record.total_coins_after == first.profile.coins
+    assert record.template_version == CHECKIN_THEMES["blue"].template_version
+    assert record.theme_id == "blue"
+    assert (await store.find_user_preference("10001")).current_theme_id == "blue"
+    assert await store.select_theme(user_id="10001", theme_id="default") == "default"
+
+
+async def test_titles_require_unlock_and_achievements_are_idempotent(store):
+    profile = replace(await store.get_profile("u"), total_days=30, streak_days=7)
+    assert await store.unlock_achievements(profile) == ("first_meeting", "streak_7", "total_30")
+    assert await store.unlock_achievements(profile) == ()
+    assert (await store.get_user_preference("u")).selected_title_id == "total_30"
+    assert await store.select_title(user_id="u", title="七日同行") == "streak_7"
+    with pytest.raises(ValueError, match="尚未解锁"):
+        await store.select_title(user_id="u", title="千日物语")
+
+
+async def test_manual_birthday_wins_over_late_qq_lookup(store):
+    await store.set_birthday(user_id="u", month=2, day=29, source="manual")
+    result = await store.set_qq_birthday_if_not_manual(user_id="u", month=8, day=8)
+    assert result.birthday_label == "02-29" and result.birthday_source == "manual"
+    assert (await store.clear_birthday("u")).birthday_label == ""
+
+
+async def test_group_presence_is_separate_from_daily_reward(store):
+    first = await sign(store, "a", "1")
+    second = await sign(store, "a", "2")
+    assert second.duplicate and first.profile == second.profile
+    await sign(store, "b", "2")
+    store.date_key = "2026-06-25"
+    await sign(store, "a", "1")
+    await sign(store, "c", "2")
+    for kind in ["month", "total", "streak"]:
+        group = await store.get_group_ranking(group_id="1", ranking_type=kind)
+        assert [(e["user_id"], e["value"]) for e in group["entries"]] == [("a", 2)]
+    other = await store.get_group_ranking(group_id="2", ranking_type="today")
+    assert [e["user_id"] for e in other["entries"]] == ["c"]
+    assert (await store.find_profile("a")).total_days == 2
+
+
+@pytest.mark.parametrize("existing", [True, False])
+async def test_queries_use_read_only_database(plugin, event_factory, store, monkeypatch, existing):
+    if existing:
+        await sign(store)
+    connect = store._connect
+
+    def read_only():
+        conn = connect()
+        conn.execute("PRAGMA query_only = ON")
+        return conn
+
+    monkeypatch.setattr(store, "_connect", read_only)
+    event = event_factory()
+    status = await plugin.services.checkin_queries.get_status_payload(event)
+    rank = await plugin.services.checkin_queries.get_ranking_payload(event)
+    shop = await plugin.services.checkin_queries.get_shop_catalog_payload(event)
+    assert status["profile_exists"] is existing
+    assert rank["self_rank"] == (1 if existing else None)
+    assert all("user_id" not in entry for entry in rank["entries"])
+    current = [theme for theme in shop["themes"] if theme["current"]]
+    assert len(current) == 1 and current[0]["owned"] and current[0]["theme_id"] == "default"
+    assert (await store.find_profile("10001") is not None) == existing
+
+
+@pytest.mark.parametrize("pending,success", [
+    (DeliveryStatus.UNKNOWN, DeliveryStatus.CONFIRMED),
+    (DeliveryStatus.TIMED_OUT, DeliveryStatus.ACCEPTED),
+])
+async def test_checkin_serializes_delivery_and_reuses_unconfirmed_card(
+    plugin, daily_event, image_index, monkeypatch, pending, success
+):
+    entered, resume = asyncio.Event(), asyncio.Event()
+    event = daily_event()
+
+    async def submit(target, *args, **kwargs):
+        if target is event:
+            entered.set()
+            await resume.wait()
+            return pending
+        return success
+
+    send = AsyncMock(side_effect=submit)
+    monkeypatch.setattr("astrbot_plugin_get_px.checkin.application.send_once", send)
+    service = plugin.services.checkin_service
+    service.settle_checkin = AsyncMock(wraps=service.settle_checkin)
+    first = asyncio.create_task(service.run_checkin(event))
+    await asyncio.wait_for(entered.wait(), timeout=3)
+    second = asyncio.create_task(service.run_checkin(daily_event("200")))
+    await asyncio.sleep(0)
+    try:
+        assert service.settle_checkin.await_count == 1
+    finally:
+        resume.set()
+    initial, retry = await asyncio.gather(first, second)
+    assert initial.status == "delivery_unknown" and initial.delivery_status is pending
+    assert retry.status == "ok" and retry.delivery_status is success
+    assert retry.profile.total_days == 1 and retry.profile.coins == initial.profile.coins
+    assert service.settle_checkin.await_count == send.await_count == 2
+    assert len(await image_index.get_used_illust_ids(event_scope(event), feature="checkin")) == 1
+    plugin.html_render.assert_awaited_once()
+    plugin.downloader.download_for_send.assert_awaited_once()
+
+
+async def test_paid_refresh_is_atomic_with_daily_record(store):
+    details = dict(
+        user_id="10001",
+        cost=10,
+        mode="pixiv_daily",
+        source="ranking:day",
+        illust_id="445566",
+        title="Blue Sky",
+        author="Alice",
+    )
+    await store.add_coins(user_id="10001", amount=100)
+    before = await store.find_profile("10001")
+    assert not (await store.purchase_background_refresh(**details)).success
+    assert await store.find_profile("10001") == before
+    checked = await sign(store)
+    purchase = await store.purchase_background_refresh(**details)
+    assert purchase.success and purchase.record == await store.get_today_record("10001")
+    assert purchase.profile.coins == checked.profile.coins - 10
+    assert purchase.record.total_coins_after == purchase.profile.coins
+    assert purchase.record.background_illust_id == "445566"
+
+
+@pytest.mark.parametrize("source", ["ai", "hitokoto"])
+async def test_greeting_can_upgrade_local_once_but_cannot_replace_remote(store, source):
+    await sign(store)
+
+    async def update(text, origin):
+        return await store.update_record_content(
+            user_id="10001",
+            date_key=store.date_key,
+            event_key="summer",
+            event_label="夏天",
+            greeting=text,
+            greeting_source=origin,
+            secondary_note="note",
+            template_version="default:1",
         )
 
+    local = await update("本地问候", "local")
+    assert await update("第二次本地问候", "local") == local
+    remote = await update("远程问候", source)
+    assert remote.greeting == "远程问候" and remote.greeting_source == source
+    assert await update("重复请求", source) == remote
+    assert await update("回退", "local") == remote
 
-if __name__ == "__main__":
-    unittest.main()
+
+async def test_structured_error_and_text_fallback_preserve_award(plugin, event_factory, store):
+    event = event_factory()
+    plugin.checkin_cache = None
+    plugin.services.checkin_service.prepare_record_content = AsyncMock(side_effect=lambda event, r, **kw: r)
+    outcome = await plugin.services.checkin_service.run_checkin(event)
+    assert outcome.status == "completed_with_notice" and outcome.message
+    assert outcome.delivery_status is None
+    assert outcome.profile == await store.find_profile("10001")
+    plugin.checkin_store = None
+    error = await plugin.services.checkin_service.run_checkin(event)
+    assert error.status == "error" and error.profile is None
+    event.send.assert_not_called()
+
+
+@pytest.mark.parametrize("cancel_after_commit", [False, True])
+async def test_paid_background_survives_theme_change(
+    plugin, store, daily_event, illust_factory, monkeypatch, cancel_after_commit
+):
+    event = daily_event()
+    service = plugin.services.checkin_service
+    plugin.client.query_page.side_effect = [
+        PixivPage([illust_factory(21)]), PixivPage([illust_factory(22)])
+    ]
+    assert (await service.run_checkin(event)).status == "ok"
+    await store.add_coins(user_id="10001", amount=300)
+    balance = (await store.find_profile("10001")).coins
+    refresh = plugin.services.checkin_shop.refresh_background
+    if cancel_after_commit:
+        purchase = store.purchase_background_refresh
+
+        async def cancel(**kwargs):
+            assert (await purchase(**kwargs)).success
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(store, "purchase_background_refresh", cancel)
+        with pytest.raises(asyncio.CancelledError):
+            await refresh(event)
+        event.send.assert_awaited_once()
+    else:
+        assert await refresh(event) is None
+        assert event.send.await_count == 2
+
+    await store.purchase_theme(user_id="10001", theme_id="red", cost=0)
+    result = await service.run_checkin(event)
+    assert result.status == "ok" and result.profile.coins == balance - 100
+    data = plugin.html_render.await_args.args[1]
+    assert data["theme_code"] == "02" and data["artwork_id"] == "22"
+    assert data["artwork_url"] != plugin.html_render.await_args_list[0].args[1]["artwork_url"]
+    assert plugin.client.query_page.await_count == plugin.downloader.download_for_send.await_count == 2
+    plugin.client.illust_detail.assert_not_awaited()
+
+
+async def test_refresh_encoding_failure_releases_real_claim_without_charge(
+    plugin, store, image_index, event_factory, monkeypatch
+):
+    await sign(store)
+    await store.add_coins(user_id="10001", amount=300)
+    before = await store.get_profile("10001")
+    event = event_factory()
+    claims = []
+
+    def fail_encoding(path):
+        claims.extend(tuple(row) for row in image_index._get_conn().execute(
+            "SELECT feature, source_key FROM image_usage"
+        ))
+        return ""
+
+    monkeypatch.setattr("astrbot_plugin_get_px.checkin.card._file_to_data_url", fail_encoding)
+    renderer = plugin.services.checkin_renderer
+    release = AsyncMock(wraps=renderer.release_background_claim)
+    monkeypatch.setattr(renderer, "release_background_claim", release)
+    message = await plugin.services.checkin_shop.run_refresh_background_locked(event, "10001")
+    assert message == "新背景无法处理，本次不扣金币，请稍后重试"
+    release.assert_awaited_once()
+    owner = release.await_args.kwargs["owner"]
+    assert owner and claims == [("checkin_pending", f"checkin:inflight:{owner}")]
+    assert not image_index._get_conn().execute("SELECT 1 FROM image_usage").fetchall()
+    assert await store.get_profile("10001") == before
+    event.send.assert_not_awaited()
+
+
+async def test_calendar_outcome_and_direct_services(store, image_index, event_factory, tmp_path, monkeypatch):
+    from astrbot_plugin_get_px.checkin.application import CheckinService
+    from astrbot_plugin_get_px.checkin.cache import CheckinCardCache
+    from astrbot_plugin_get_px.checkin.calendar import CalendarOutcome
+    from astrbot_plugin_get_px.checkin.models import CardBackground
+    from astrbot_plugin_get_px.checkin.commands import CheckinCommandService
+    from astrbot_plugin_get_px.checkin.application import CheckinQueryService
+    from astrbot_plugin_get_px.checkin.rules import CheckinRewardSettings
+    from astrbot_plugin_get_px.checkin.shop import CheckinShopService
+    from astrbot_plugin_get_px.pixiv.safety import ContentSafetyPolicy
+
+    monkeypatch.setattr("astrbot_plugin_get_px.checkin.store.CheckinStore.today_key", store.today_key)
+    enabled = True
+
+    async def check_enabled(_event):
+        return (enabled, "" if enabled else "签到功能已关闭")
+
+    async def render_jpeg(*_a, **_kw):
+        path = tmp_path / "cal.jpg"
+        Image.new("RGB", (1600, 900), "navy").save(path)
+        return str(path)
+
+    cfg = {"checkin_enabled": True, "checkin_greeting_mode": "local", "checkin_avatar_enabled": False}
+    host = SimpleNamespace(
+        services=SimpleNamespace(
+            checkin_store=store,
+            checkin_cache=CheckinCardCache(tmp_path / "cache"),
+            image_index=image_index,
+            html_render=AsyncMock(side_effect=render_jpeg),
+        ),
+        data_dir=tmp_path,
+        _cfg_bool=lambda k, d: bool(cfg.get(k, d)),
+        _cfg_str=lambda k, d: str(cfg.get(k, d)),
+        _cfg_int=lambda k, d, lo, hi: d,
+        _cfg_float=lambda k, d, lo, hi: d,
+        _cfg_get=cfg.get,
+        reward_settings=CheckinRewardSettings,
+        checkin_enabled_for=check_enabled,
+        safety_policy=AsyncMock(return_value=ContentSafetyPolicy(match_mode="严格")),
+    )
+
+    checkin_service = CheckinService(host)
+    query_service = CheckinQueryService(host)
+    shop_service = CheckinShopService(host, query_service=query_service, checkin_service=checkin_service)
+    cmd_service = CheckinCommandService(host, query_service=query_service, checkin_service=checkin_service)
+    cmd_service.renderer.prepare_calendar_background = AsyncMock(return_value=CardBackground(mode="fallback"))
+
+    # Direct CheckinService invocation without a Star plugin (text fallback since no background fetch mock).
+    event = event_factory()
+    checkin_service.renderer.prepare_background = AsyncMock(return_value=CardBackground(mode="fallback"))
+    checkin_service.renderer.render_card_with_fallback = AsyncMock(side_effect=RuntimeError("skip-render"))
+    outcome = await checkin_service.run_checkin(event)
+    assert outcome.status == "completed_with_notice" and outcome.profile.total_days == 1
+
+    # Direct CheckinShopService invocation without a Star plugin.
+    assert "签到商店" in shop_service.build_shop_text()
+    assert "金币不足" in await shop_service.buy_boost(event, "1")
+    await store.add_coins(user_id="10001", amount=200)
+    assert "成功" in await shop_service.buy_boost(event, "1")
+
+    # Structured CalendarOutcome: ok (miss then hit), invalid_request, disabled, unavailable.
+    first = await cmd_service.build_and_send_calendar(event, "2026-06")
+    assert isinstance(first, CalendarOutcome)
+    assert first.status == "ok" and first.month == "2026-06" and not first.cache_hit
+    assert first.record_count == 1 and first.background_mode == "fallback"
+    second = await cmd_service.build_and_send_calendar(event, "2026-06")
+    assert second.status == "ok" and second.cache_hit is True
+    bad = await cmd_service.build_and_send_calendar(event, "2026-13")
+    assert bad.status == "invalid_request"
+    enabled = False
+    disabled = await cmd_service.build_and_send_calendar(event, "2026-06")
+    assert disabled.status == "disabled"
+    enabled = True
+    host.services = SimpleNamespace(**{**host.services.__dict__, "checkin_store": None})
+    unavailable = await cmd_service.build_and_send_calendar(event, "2026-06")
+    assert unavailable.status == "unavailable"

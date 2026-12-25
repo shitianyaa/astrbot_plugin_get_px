@@ -11,22 +11,13 @@ import uuid
 from astrbot.api import logger
 from astrbot.core.platform.message_session import MessageSession
 
-if __package__:
-    from .pixiv.safety import (
-        ContentSafetyPolicy,
-        MATCH_MODES,
-        normalize_illust_ids,
-        normalize_terms,
-        normalize_safety_text,
-    )
-else:
-    from pixiv.safety import (
-        ContentSafetyPolicy,
-        MATCH_MODES,
-        normalize_illust_ids,
-        normalize_terms,
-        normalize_safety_text,
-    )
+from .pixiv.safety import (
+    ContentSafetyPolicy,
+    MATCH_MODES,
+    normalize_illust_ids,
+    normalize_terms,
+    normalize_safety_text,
+)
 
 
 CONFIG_KEY = "safety_groups"

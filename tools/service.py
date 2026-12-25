@@ -3,28 +3,172 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 import math
 import time
 
 from astrbot.api import logger
 from ..checkin.application import checkin_enabled_for_event
+from ..checkin.application import checkin_summary
 from ..checkin.store import CheckinStore
 from ..group_safety import normalize_session
 
-from ..pixiv.catalog import CandidateStream, artwork_record
-from ..pixiv.constants import MAX_IMAGE_COUNT
-from ..pixiv.selection import ImageSelection, SELECTION_PARAMETERS
-from ..pixiv.query import ArtworkQuery, QUERY_KEYS, MODES, QueryError
-from ..pixiv.safety import matched_illustration_term
+from ..pixiv.catalog import CandidateStream
+from ..pixiv.execution import SearchResult
+from ..pixiv.query import (
+    ArtworkQuery,
+    ImageSelection,
+    MAX_IMAGE_COUNT,
+    MODES,
+    QUERY_KEYS,
+    QueryError,
+    SELECTION_PARAMETERS,
+)
+from ..pixiv.recent import recent_candidates, with_recent_detail
 from ..pixiv.discovery import DiscoveryService
-from .checkin_tools import (
+from .definitions import (
+    GetPxArtworksTool,
     GetPxCheckinInfoTool,
     GetPxCheckinTool,
+    GetPxContextTool,
+    GetPxImageTool,
+    GetPxUsersTool,
+    MAX_TOOL_TAG_LENGTH,
 )
-from .definitions import MAX_TOOL_TAG_LENGTH
-from .requests import EventRequests
-from .images import GetPxImageTool, GetPxContextTool
-from .discovery import GetPxArtworksTool, GetPxUsersTool
+
+
+@dataclass
+class ToolResult(SearchResult):
+    retry_allowed: bool = False
+    submission_uncertain: bool = False
+
+def image_summary(result) -> dict:
+    uncertain = any(
+        result.delivery.get(state, 0) for state in ("accepted", "timed_out", "unknown")
+    )
+    summary = {
+        "running": result.running,
+        "requested_count": result.requested_count,
+        "effective_count": result.count,
+        "max_count": result.max_count,
+        "count_limits": list(result.count_limits),
+        "downloaded_count": result.downloaded_count,
+        "delivery": dict(result.delivery),
+        "settlement": result.settlement,
+        "message": result.message,
+        "notice": result.notice,
+        "interrupted": result.interrupted,
+        "retry_allowed": result.retry_allowed,
+        "guidance": (
+            "本结果只属于当前取图任务，其他不同任务可继续。"
+            "running 为 true 时仍在执行；没有 delivery 状态时不得声称已发送。"
+            "数量缩减按 count_limits 和 notice 的实际原因解释。"
+            "发送调用返回不等于用户实际收到；不主动报告金额或余额。"
+            + ("送达尚未确认，请勿宣称已收到。" if uncertain else "")
+        ),
+    }
+    if result.targets:
+        summary["targets"] = [dict(target) for target in result.targets]
+    if getattr(result, "artworks", None):
+        summary["artworks"] = [dict(artwork) for artwork in result.artworks]
+    if result.retry_allowed:
+        summary["guidance"] += (
+            "本任务未提交图片，可在原需求内调整条件或重试；遵守本消息总预算。"
+        )
+    else:
+        summary["guidance"] += "不要重试已提交或送达待确认的任务。"
+    return summary
+
+
+@dataclass
+class EventRequests:
+    limit: int
+    deadline: float
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    results: dict = field(default_factory=dict)
+    used: int = 0
+    admitted: bool = False
+    query_deadline: float | None = None
+
+    @classmethod
+    def for_event(cls, event, limit, timeout):
+        key = "get_px_tool_requests"
+        state = event.get_extra(key)
+        if state is None:
+            state = cls(limit, time.monotonic() + timeout)
+            event.set_extra(key, state)
+        return state
+
+    def duplicate(self, key):
+        result = self.results.get(key)
+        if result is None or (not result.running and result.retry_allowed):
+            return None
+        summary = image_summary(result)
+        summary.update(duplicate_call=True, notice="", retry_allowed=False)
+        summary["guidance"] += (
+            "这是同一取图任务的已有结果，没有新增发送；其他不同任务可继续。"
+        )
+        return summary
+
+    async def send(self, key, count, event, admit, execute):
+        existing = self.duplicate(key)
+        if existing is not None:
+            return existing
+        async with self.lock:
+            existing = self.duplicate(key)
+            if existing is not None:
+                return existing
+            outcome = ToolResult(count)
+            outcome.max_count = self.limit
+            self.results[key] = outcome
+            event.set_extra("get_px_image_execution", outcome)
+            previous_used = self.used
+            allowed = min(count, max(0, self.limit - self.used))
+            try:
+                if time.monotonic() >= self.deadline:
+                    outcome.message = "本条消息的取图等待预算已用尽，本任务未开始发送。"
+                elif not allowed:
+                    outcome.message = (
+                        "本条消息的取图总张数已达配置上限，本任务未开始发送。"
+                    )
+                    outcome.count_limits.append("event_limit")
+                else:
+                    wait = 0 if self.admitted else admit()
+                    if wait:
+                        outcome.message = (
+                            f"请求触发频率限制，还需等待 {wait} 秒，本任务未开始取图。"
+                        )
+                        outcome.retry_allowed = True
+                    else:
+                        self.admitted = True
+                        await execute(outcome, allowed, self.deadline)
+            finally:
+                outcome.running = False
+                outcome.requested_count = count
+                submitted = sum(
+                    n for status, n in outcome.delivery.items() if status != "failed"
+                )
+                self.used += (
+                    allowed
+                    if outcome.submission_uncertain and not outcome.delivery
+                    else submitted
+                )
+                if time.monotonic() >= self.deadline:
+                    outcome.retry_allowed = False
+                if allowed and allowed < count:
+                    if previous_used:
+                        outcome.count_limits.append("event_limit")
+                        outcome.notice += (
+                            f"本条消息剩余名额为 {allowed} 张，其余未执行。"
+                        )
+                    else:
+                        outcome.count_limits.insert(0, "max_count")
+                        outcome.notice = (
+                            f"本次请求 {count} 张，插件单次上限为 {self.limit} 张。"
+                            + outcome.notice
+                        )
+            return image_summary(outcome)
 
 
 class ImageToolService:
@@ -40,6 +184,25 @@ class ImageToolService:
         self.discovery = DiscoveryService(plugin)
         self._explicit_claims = set()
 
+    def _services(self):
+        services = getattr(self.plugin, "services", None)
+        if services is None and callable(getattr(self.plugin, "wire_services", None)):
+            services = self.plugin.wire_services()
+        return services
+
+    @contextmanager
+    def _track_call(self):
+        """同一任务嵌套调用时，只有最外层负责注销。"""
+        task = asyncio.current_task()
+        if task in self._calls:
+            yield
+            return
+        self._calls.add(task)
+        try:
+            yield
+        finally:
+            self._calls.discard(task)
+
     def register(self):
         image = GetPxImageTool(self)
         self.tools = [
@@ -48,36 +211,56 @@ class ImageToolService:
             GetPxArtworksTool(self),
             GetPxUsersTool(self),
         ]
-        if self.plugin._cfg_bool("checkin_enabled", False):
+        if self.plugin.checkin_options().enabled:
             self.tools.extend(
                 [
                     GetPxCheckinInfoTool(self),
                     GetPxCheckinTool(self),
                 ]
             )
-        self.plugin.context.add_llm_tools(*self.tools)
-        # 旧框架 add_llm_tools 的归属解析不完整，显式指向已注册入口模块。
-        for tool in self.tools:
-            tool.handler_module_path = type(self.plugin).__module__
+        manager = self.plugin.context.get_llm_tool_manager()
+        names = {tool.name for tool in self.tools}
+        previous = [
+            (i, tool) for i, tool in enumerate(manager.func_list)
+            if getattr(tool, "name", None) in names
+        ]
+        try:
+            self.plugin.context.add_llm_tools(*self.tools)
+            # 旧框架 add_llm_tools 的归属解析不完整，显式指向已注册入口模块。
+            for tool in self.tools:
+                tool.handler_module_path = type(self.plugin).__module__
+        except BaseException:
+            self._unregister()
+            for i, old in previous:
+                if not any(getattr(t, "name", None) == old.name for t in manager.func_list):
+                    manager.func_list.insert(i, old)
+            raise
 
-    async def close(self):
-        self.active = False
-        for tool in self.tools:
-            tool.active = False
-        tasks = tuple(self._calls)
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        self.discovery.clear()
-        await self.discovery.stats_client.close()
-        self._explicit_claims.clear()
+    def _unregister(self):
+        if not self.tools:
+            return
         manager = self.plugin.context.get_llm_tool_manager()
         manager.func_list[:] = [
             tool
             for tool in manager.func_list
             if all(tool is not owned for owned in self.tools)
         ]
+
+    async def close(self):
+        self.active = False
+        for tool in self.tools:
+            tool.active = False
+        try:
+            self._unregister()
+        finally:
+            tasks = tuple(self._calls)
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            self.discovery.clear()
+            self._explicit_claims.clear()
+            await self.discovery.stats_client.close()
 
     def _event(self, context):
         event = context.context.event
@@ -131,22 +314,19 @@ class ImageToolService:
         ):
             raise ValueError("工具等待预算无效")
         state = EventRequests.for_event(
-            event, self.plugin._cfg_int("max_count", 5, 1, MAX_IMAGE_COUNT),
+            event, self.plugin.search_options().max_count,
             timeout - min(30.0, timeout / 2),
         )
         key = (query, selection)
-        task = asyncio.current_task()
-        self._calls.add(task)
-        try:
+        search_service = self._services().pixiv_search
+        with self._track_call():
             return await state.send(
                 key, count, event,
-                lambda: self.plugin._check_rate_limit(event.get_sender_id()),
+                lambda: search_service.check_rate_limit(event.get_sender_id()),
                 lambda outcome, allowed, deadline: self._execute_image(
                     event, query, allowed, send_mode, selection, outcome, deadline
                 ),
             )
-        finally:
-            self._calls.discard(task)
 
     async def _execute_image(self, event, query, count, send_mode, selection, outcome, deadline):
         holds = {(event.unified_msg_origin, target.key) for target in query.targets}
@@ -159,7 +339,7 @@ class ImageToolService:
             self._explicit_claims.update(holds)
             acquired = True
             # 留一半（最多30秒）给发送、结算和清理，实际发送仍遵循已有回执规则。
-            await self.plugin._execute_search(
+            await self._services().pixiv_search.execute_search(
                 event,
                 query.tag,
                 str(count),
@@ -221,52 +401,49 @@ class ImageToolService:
                 "artworks": [],
                 "message": "mode=recent 仅支持搭配 limit（1 至 10）。",
             }
-        task = asyncio.current_task()
         try:
-            event = self._event(context)
-            normalize_session(event.unified_msg_origin)
-            timeout = context.tool_call_timeout
-            if (
-                type(timeout) not in (int, float)
-                or not math.isfinite(timeout)
-                or timeout <= 0
-            ):
-                raise ValueError("工具等待预算无效")
-            self._calls.add(task)
-            state = EventRequests.for_event(
-                event, self.plugin._cfg_int("max_count", 5, 1, MAX_IMAGE_COUNT),
-                timeout - min(30.0, timeout / 2),
-            )
-            if state.query_deadline is None:
-                state.query_deadline = time.monotonic() + min(
-                    timeout, self.plugin._cfg_float("request_timeout", 30.0, 5.0, 120.0)
+            with self._track_call():
+                event = self._event(context)
+                normalize_session(event.unified_msg_origin)
+                timeout = context.tool_call_timeout
+                if (
+                    type(timeout) not in (int, float)
+                    or not math.isfinite(timeout)
+                    or timeout <= 0
+                ):
+                    raise ValueError("工具等待预算无效")
+                search_opts = self.plugin.search_options()
+                state = EventRequests.for_event(
+                    event, search_opts.max_count,
+                    timeout - min(30.0, timeout / 2),
                 )
-            if is_recent:
-                recent_args = {"limit": args["limit"]} if "limit" in args else {}
-                return await self.recent_artworks(
-                    context, recent_args, deadline=state.query_deadline
-                )
-            remaining = min(timeout, state.query_deadline - time.monotonic())
-            if remaining <= 0:
-                return self.discovery.error(TimeoutError())
-            return await self.discovery.query(event, kind, args, remaining)
+                if state.query_deadline is None:
+                    state.query_deadline = time.monotonic() + min(
+                        timeout, search_opts.request_timeout
+                    )
+                if is_recent:
+                    recent_args = {"limit": args["limit"]} if "limit" in args else {}
+                    return await self.recent_artworks(
+                        context, recent_args, deadline=state.query_deadline
+                    )
+                remaining = min(timeout, state.query_deadline - time.monotonic())
+                if remaining <= 0:
+                    return self.discovery.error(TimeoutError())
+                return await self.discovery.query(event, kind, args, remaining)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             return self.discovery.error(exc)
-        finally:
-            self._calls.discard(task)
 
     async def get_context(self, context, args):
         if args:
             raise ValueError("状态工具不接受参数")
         event = self._event(context)
         normalize_session(event.unified_msg_origin)
-        task = asyncio.current_task()
-        self._calls.add(task)
-        try:
-            policy = await self.plugin._content_safety_policy(event)
-            cost = self.plugin._p_unit_cost()
+        with self._track_call():
+            policy = await self.plugin.safety_policy(event)
+            search_opts = self.plugin.search_options()
+            cost = search_opts.p_coin_cost
             checkin_on, _ = await checkin_enabled_for_event(self.plugin, event)
             charging = cost > 0 and checkin_on
             coins = None
@@ -276,33 +453,24 @@ class ImageToolService:
                     raise ValueError("余额服务暂不可用")
                 profile = await wallet.find_profile(event.get_sender_id())
                 coins = profile.coins if profile is not None else 0
+            token_configured = search_opts.pixiv_token_configured
             return {
                 "balance": coins,
                 "charging": charging,
                 "checkin_enabled": checkin_on,
                 "unit_cost": cost if charging else 0,
                 "affordable_count": coins // cost if charging else None,
-                "max_count": self.plugin._cfg_int("max_count", 5, 1, MAX_IMAGE_COUNT),
-                "preferred_source": self.plugin._cfg_str(
-                    "preferred_image_source", "Lolicon"
-                ),
-                "quality": self.plugin._cfg_str("image_quality", "original"),
-                "size_limit_mib": self.plugin._cfg_float(
-                    "auto_downgrade_original_mb", 10.0, 0.0, 25.0
-                ),
-                "forward_threshold": self.plugin._forward_threshold(),
+                "max_count": search_opts.max_count,
+                "preferred_source": search_opts.preferred_source,
+                "quality": search_opts.image_quality,
+                "size_limit_mib": search_opts.auto_downgrade_original_mb,
+                "forward_threshold": search_opts.forward_threshold,
                 "allow_r18": not policy.general_only_enabled,
                 "keyword_match_mode": policy.match_mode,
                 "capabilities": {
                     "configured_sources": ["lolicon"]
-                    + (
-                        ["pixiv"]
-                        if self.plugin._cfg_str("pixiv_refresh_token", "")
-                        else []
-                    ),
-                    "available_modes": list(MODES)
-                    if self.plugin._cfg_str("pixiv_refresh_token", "")
-                    else ["auto"],
+                    + (["pixiv"] if token_configured else []),
+                    "available_modes": list(MODES) if token_configured else ["auto"],
                     "pixiv_auth_verified": False,
                     "public_query_free": True,
                 },
@@ -312,8 +480,6 @@ class ImageToolService:
                     else "当前取图免费，不读取余额、不按金币限制数量；无需核对金币即可调用取图工具，仍受数量、频率与内容安全限制。"
                 ),
             }
-        finally:
-            self._calls.discard(task)
 
     async def recent_artworks(self, context, args, *, deadline: float | None = None):
         if not set(args).issubset({"limit"}):
@@ -333,9 +499,7 @@ class ImageToolService:
             }
         event = self._event(context)
         normalize_session(event.unified_msg_origin)
-        task = asyncio.current_task()
-        self._calls.add(task)
-        try:
+        with self._track_call():
             store = getattr(self.plugin, "recent_artworks", None)
             if store is None:
                 return {
@@ -352,9 +516,7 @@ class ImageToolService:
                     "artworks": [],
                     "message": "未找到可关联的普通发图记录（不包含签到卡，也不支持识别外部图片）。",
                 }
-            policy = await self.plugin._content_safety_policy(event)
-            current_identity = policy.cache_identity()
-            blocked_ids = set(policy.blacklisted_illust_ids)
+            policy = await self.plugin.safety_policy(event)
             filter_stream = None
             admitted = False
             artworks = []
@@ -364,29 +526,11 @@ class ImageToolService:
                 if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
                     timeout = 30.0
                 effective_deadline = time.monotonic() + min(
-                    timeout, self.plugin._cfg_float("request_timeout", 30.0, 5.0, 120.0)
+                    timeout, self.plugin.search_options().request_timeout
                 )
-            for item in resolved["artworks"]:
-                saved_identity = item.pop("_safety_identity", None)
-                needs_detail = bool(item.pop("needs_detail", False))
-                pid = str(item.get("id") or "").partition(":")[0]
-                if pid and pid in blocked_ids:
-                    continue
-                if not needs_detail:
-                    # 缓存摘要先按当前黑名单与关键词过滤，不联网也能即时拦截。
-                    pseudo_illust = {
-                        "id": pid,
-                        "title": item.get("title", ""),
-                        "tags": [
-                            {"name": t} if isinstance(t, str) else t
-                            for t in (item.get("tags") or [])
-                        ],
-                    }
-                    if matched_illustration_term(pseudo_illust, policy):
-                        continue
-                    if saved_identity is not None and saved_identity != current_identity:
-                        # 安全规则变化（如关闭 R18 或新增词涉及翻译标签）时重新拉取详情复核。
-                        needs_detail = True
+            for item, needs_detail, policy_changed in recent_candidates(
+                resolved["artworks"], policy
+            ):
                 if needs_detail:
                     if not admitted:
                         try:
@@ -409,8 +553,8 @@ class ImageToolService:
                                 "message": "公开查询等待预算已用尽，本次没有发送或扣费。",
                             }
                         break
-                    if getattr(self.plugin, "client", None) is None and hasattr(self.plugin, "_init_client"):
-                        self.plugin._init_client()
+                    if getattr(self.plugin, "client", None) is None:
+                        self._services().pixiv_search.init_client()
                     client = getattr(self.plugin, "client", None)
                     detail = None
                     if client is not None:
@@ -434,7 +578,7 @@ class ImageToolService:
                             detail = None
                     if detail is None:
                         # 策略变化导致重验但无法拉取详情时 fail-closed，避免泄漏旧元数据。
-                        if saved_identity is not None and saved_identity != current_identity:
+                        if policy_changed:
                             continue
                     else:
                         if filter_stream is None:
@@ -444,20 +588,7 @@ class ImageToolService:
                         allowed = await filter_stream.filter([detail], dimensions=False)
                         if not allowed:
                             continue
-                        rec = artwork_record(detail)
-                        item.update(
-                            {
-                                "title": rec["title"],
-                                "author": {
-                                    "id": rec["author"]["id"],
-                                    "name": rec["author"]["name"],
-                                },
-                                "tags": rec["tags"][:12],
-                                "source": "pixiv",
-                            }
-                        )
-                        if "page_count" in rec:
-                            item["page_count"] = rec["page_count"]
+                        item = with_recent_detail(item, detail)
                 item["index"] = len(artworks) + 1
                 artworks.append(item)
             return {
@@ -466,8 +597,6 @@ class ImageToolService:
                 "artworks": artworks,
                 "message": "" if artworks else "未找到可关联的普通发图记录（不包含签到卡，也不支持识别外部图片）。",
             }
-        finally:
-            self._calls.discard(task)
 
     async def checkin_info(self, context, args):
         scope = args.get("scope")
@@ -525,12 +654,8 @@ class ImageToolService:
             return {"status": "invalid_request", "message": "签到状态查询不接受参数。"}
         event = self._event(context)
         normalize_session(event.unified_msg_origin)
-        task = asyncio.current_task()
-        self._calls.add(task)
-        try:
-            return await self.plugin._get_checkin_status_payload(event)
-        finally:
-            self._calls.discard(task)
+        with self._track_call():
+            return await self._services().checkin_queries.get_status_payload(event)
 
     async def checkin_ranking(self, context, args):
         if not set(args).issubset({"ranking_type", "limit"}):
@@ -543,42 +668,18 @@ class ImageToolService:
             return {"status": "invalid_request", "message": "limit 必须为 1 至 20 的整数。"}
         event = self._event(context)
         normalize_session(event.unified_msg_origin)
-        task = asyncio.current_task()
-        self._calls.add(task)
-        try:
-            return await self.plugin._get_checkin_ranking_payload(
+        with self._track_call():
+            return await self._services().checkin_queries.get_ranking_payload(
                 event, ranking_type=ranking_type, limit=limit
             )
-        finally:
-            self._calls.discard(task)
 
     async def shop_catalog(self, context, args):
         if args:
             return {"status": "invalid_request", "message": "商店目录查询不接受参数。"}
         event = self._event(context)
         normalize_session(event.unified_msg_origin)
-        task = asyncio.current_task()
-        self._calls.add(task)
-        try:
-            return await self.plugin._get_shop_catalog_payload(event)
-        finally:
-            self._calls.discard(task)
-
-    @staticmethod
-    def _extract_result_texts(outputs: list) -> list[str]:
-        texts = []
-        for out in outputs:
-            chain = getattr(out, "chain", None)
-            if isinstance(chain, (list, tuple)):
-                parts = [
-                    str(getattr(seg, "text", "") or "").strip()
-                    for seg in chain
-                    if getattr(seg, "text", None)
-                ]
-                joined = "\n".join(p for p in parts if p)
-                if joined:
-                    texts.append(joined)
-        return texts
+        with self._track_call():
+            return await self._services().checkin_queries.get_shop_catalog_payload(event)
 
     @staticmethod
     def _get_event_flag(event, key: str) -> bool:
@@ -610,70 +711,16 @@ class ImageToolService:
                 "message": "本条消息已执行过签到，请勿重复调用。",
             }
         self._set_event_flag(event, guard_key)
-        task = asyncio.current_task()
-        self._calls.add(task)
-        try:
-            setter = getattr(event, "set_extra", None)
-            if callable(setter):
-                setter("get_px_checkin_delivery", None)
-            outputs = [item async for item in self.plugin._handle_checkin(event)]
-            texts = self._extract_result_texts(outputs)
-            getter = getattr(event, "get_extra", None)
-            delivery_status = getter("get_px_checkin_delivery") if callable(getter) else None
-            status_payload = await self.plugin._get_checkin_status_payload(event)
-            summary = {
-                "signed_today": status_payload.get("signed_today"),
-                "total_days": status_payload.get("total_days"),
-                "streak_days": status_payload.get("streak_days"),
-                "coins": status_payload.get("coins"),
-                "relationship_level": status_payload.get("relationship_level"),
-            }
-            if texts:
-                joined = "\n".join(texts)
-                failed_messages = (
-                    "签到数据尚未初始化，请稍后再试",
-                    "无法识别用户 ID，暂时不能签到",
-                    "签到失败，请稍后再试",
-                )
-                is_error = any(text in failed_messages for text in texts) or (
-                    status_payload.get("status") != "ok"
-                    or not status_payload.get("signed_today")
-                )
-                if is_error:
-                    return {"status": "error", "message": joined}
-                return {
-                    "status": "completed_with_notice",
-                    "message": joined,
-                    "summary": summary,
-                }
-            if delivery_status in ("unknown", "timed_out"):
-                return {
-                    "status": "delivery_unknown",
-                    "delivery_status": delivery_status,
-                    "message": "签到记录已保存，但签到卡送达结果未确认，请勿重复调用。",
-                    "summary": summary,
-                }
-            if delivery_status == "confirmed":
-                return {
-                    "status": "ok",
-                    "delivery_status": "confirmed",
-                    "message": "已完成每日签到流程并发送签到卡。",
-                    "summary": summary,
-                }
-            if delivery_status == "accepted":
-                return {
-                    "status": "ok",
-                    "delivery_status": "accepted",
-                    "message": "已完成每日签到流程，签到卡已提交发送。",
-                    "summary": summary,
-                }
-            return {
-                "status": "ok",
-                "message": "已完成每日签到流程。",
-                "summary": summary,
-            }
-        finally:
-            self._calls.discard(task)
+        with self._track_call():
+            outcome = await self._services().checkin_service.run_checkin(event)
+            payload = {"status": outcome.status, "message": outcome.message}
+            if outcome.status == "disabled":
+                payload["enabled"] = False
+            if outcome.delivery_status is not None:
+                payload["delivery_status"] = outcome.delivery_status.value
+            if outcome.profile is not None:
+                payload["summary"] = checkin_summary(outcome.profile, CheckinStore.today_key())
+            return payload
 
     async def checkin_calendar(self, context, args):
         if not set(args).issubset({"month"}):
@@ -694,19 +741,20 @@ class ImageToolService:
                 "message": "本条消息已发送过该月签到日历，请勿重复调用。",
             }
         self._set_event_flag(event, guard_key)
-        task = asyncio.current_task()
-        self._calls.add(task)
-        try:
-            outputs = [
-                item async for item in self.plugin._handle_checkin_calendar(event, month)
-            ]
-            texts = self._extract_result_texts(outputs)
-            if texts:
-                return {"status": "error", "message": "\n".join(texts)}
+        with self._track_call():
+            outcome = await self._services().checkin_commands.build_and_send_calendar(
+                event, month
+            )
+            if outcome.status == "disabled":
+                return {
+                    "status": "disabled",
+                    "enabled": False,
+                    "message": outcome.message,
+                }
+            if outcome.status != "ok":
+                return {"status": "error", "message": outcome.message}
             return {
                 "status": "ok",
-                "month": normalized_month,
-                "message": "已生成并发送签到日历图。",
+                "month": outcome.month or normalized_month,
+                "message": outcome.message,
             }
-        finally:
-            self._calls.discard(task)

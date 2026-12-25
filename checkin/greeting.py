@@ -36,12 +36,6 @@ def _greeting_reason_label(reason: object) -> str:
     return _GREETING_REASON_LABELS.get(value, value)
 
 
-def _greeting_result_label(result: object) -> str:
-    return {"ai": "AI", "local": "本地文案", "hitokoto": "一言"}.get(
-        str(result or ""), str(result or "")
-    )
-
-
 def _greeting_provider_label(source: object) -> str:
     return {
         "config": "指定模型",
@@ -398,10 +392,6 @@ class CheckinGreetingGenerator:
             )
         )
         return "\n\n".join(sections)
-
-    @staticmethod
-    def _normalize_response(value: object) -> str:
-        return CheckinGreetingGenerator._normalize_response_with_reason(value)[0]
 
     @staticmethod
     def _normalize_response_with_reason(value: object) -> tuple[str, str]:

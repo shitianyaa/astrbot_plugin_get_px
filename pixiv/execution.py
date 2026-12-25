@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import time
 import secrets
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
+from typing import Protocol
 
 from astrbot.api import logger
 from astrbot.api.all import Image, Plain
 from astrbot.api.message_components import Node, Nodes
 
-from .constants import AIOCQHTTP_PLATFORM, MAX_IMAGE_COUNT
+from .query import AIOCQHTTP_PLATFORM, MAX_IMAGE_COUNT
 from .delivery import (
     DeliveryNotSubmitted,
     DeliveryStatus,
@@ -19,10 +20,61 @@ from .delivery import (
     send_once,
 )
 from .downloader import cleanup
+from .safety import (
+    blocked_query_term,
+    event_scope,
+    filter_blacklisted_illusts,
+    filter_manga,
+    get_service,
+    read_search_options,
+    resolve_content_safety_policy,
+)
 from .recent import summarize_sent_artwork
-from .search_result import SearchResult
-from .selection import ImageSelection
+from .query import ImageSelection
 from .client import SourceRequest
+
+class WalletProfileProtocol(Protocol):
+    coins: int
+
+
+class WalletSpendResultProtocol(Protocol):
+    success: bool
+    message: str
+    profile: WalletProfileProtocol
+
+
+class WalletProtocol(Protocol):
+    async def find_profile(self, user_id: str) -> WalletProfileProtocol | None: ...
+
+    async def get_profile(self, user_id: str) -> WalletProfileProtocol: ...
+
+    async def spend_coins(
+        self, *, user_id: str, cost: int
+    ) -> WalletSpendResultProtocol: ...
+
+
+@dataclass
+class SearchResult:
+    """取图执行事实，供命令和工具共用；模型反馈由 tools/ 投影。"""
+
+    requested_count: int
+    max_count: int = 0
+    count_limits: list[str] = field(default_factory=list)
+    count: int = 0
+    downloaded_count: int = 0
+    delivery: dict[str, int] = field(default_factory=dict)
+    settlement: str = "not_required"
+    message: str = ""
+    notice: str = ""
+    interrupted: bool = False
+    submission_started: bool = False
+    running: bool = True
+    targets: list[dict] = field(default_factory=list)
+    artworks: list[dict] = field(default_factory=list)
+
+    def record_delivery(self, status: DeliveryStatus, count: int) -> None:
+        self.delivery[status.value] = self.delivery.get(status.value, 0) + count
+
 
 LOG_PREFIX = "[GetPx]"
 DEFAULT_IMAGE_SIZE_LIMIT_MB = 10.0
@@ -49,6 +101,18 @@ def _search_source_label(value: object) -> str:
     return source
 
 
+@dataclass(frozen=True)
+class ImageCharge:
+    """请求开始时确定的有效单价和钱包，贯穿并发保护、预检和结算。"""
+
+    unit_cost: int
+    wallet: WalletProtocol | None
+
+    @property
+    def charging(self) -> bool:
+        return self.unit_cost > 0 and self.wallet is not None
+
+
 class SearchExecution:
     """状态仅属于本次请求，命令与模型工具共用同一执行链。"""
 
@@ -59,6 +123,7 @@ class SearchExecution:
         tag,
         count_str,
         *,
+        charge: ImageCharge,
         tool=False,
         result=None,
         selection_deadline=None,
@@ -69,6 +134,8 @@ class SearchExecution:
     ):
         self.plugin = plugin
         self.event = event
+        self.sender_id = str(event.get_sender_id() or "")
+        self.charge = charge
         self.tag = tag
         self.count_str = count_str
         self.tool = tool
@@ -105,6 +172,47 @@ class SearchExecution:
             await self._finish()
         return self.result
 
+    def _image_index(self):
+        return get_service(self.plugin, "image_index")
+
+    def _downloader(self):
+        return get_service(self.plugin, "downloader")
+
+    def _recent_artworks(self):
+        return get_service(self.plugin, "recent_artworks")
+
+    def _check_rate_limit(self, user_id: str) -> int:
+        checker = getattr(self.plugin, "check_rate_limit", None) or getattr(
+            self.plugin, "_check_rate_limit", None
+        )
+        return checker(user_id) if callable(checker) else 0
+
+    async def _balance_error(self, user_id: str, count: int) -> str:
+        checker = getattr(self.plugin, "p_balance_error", None) or getattr(
+            self.plugin, "_p_balance_error", None
+        )
+        if callable(checker):
+            return await checker(user_id, count, charge=self.charge)
+        cost = self.charge.unit_cost
+        if not user_id or cost <= 0 or count <= 0 or self.charge.wallet is None:
+            return ""
+        try:
+            profile = await self.charge.wallet.get_profile(user_id)
+        except Exception as exc:
+            logger.warning(
+                f"{LOG_PREFIX} /p 金币预检失败，本次免检放行: "
+                f"error_type={type(exc).__name__}"
+            )
+            return ""
+        total = cost * count
+        if profile.coins < total:
+            return f"金币不足，需要 {total}，当前只有 {profile.coins}。"
+        return ""
+
+    def _delivery_host(self):
+        getter = getattr(self.plugin, "delivery_host", None)
+        return getter() if callable(getter) else self.plugin
+
     async def _prepare(self):
         """校验数量、余额和安全策略，准备本次下载配置。"""
         self.selection = (
@@ -113,24 +221,19 @@ class SearchExecution:
             else ImageSelection()
         )
         self.result = self.result if self.result is not None else SearchResult(1)
-        self.sender_id = str(self.event.get_sender_id() or "")
-        self.unit_cost = self.plugin._p_unit_cost()
-        checker = getattr(self.plugin, "_is_checkin_enabled_for_event", None)
-        if callable(checker):
-            checkin_active, _ = await checker(self.event)
-        else:
-            checkin_active = self.plugin._cfg_bool("checkin_enabled", False)
-        charge_requested = self.unit_cost > 0 and checkin_active
-        self.wallet = getattr(self.plugin, "checkin_store", None)
-        self.charging = charge_requested and self.wallet is not None
-        self.max_count = self.plugin._cfg_int("max_count", 5, 1, MAX_IMAGE_COUNT)
+        opts = read_search_options(self.plugin)
+        self.max_count = opts.max_count
         self.result.max_count = self.max_count
-        self.forward_threshold = self.plugin._forward_threshold()
+        self.forward_threshold = opts.forward_threshold
         if self.tool and self.send_mode == "single":
             self.forward_threshold = MAX_IMAGE_COUNT
         elif self.tool and self.send_mode == "forward":
             self.forward_threshold = 0
-        wait = 0 if self.rate_limit_checked else self.plugin._check_rate_limit(self.event.get_sender_id())
+        wait = (
+            0
+            if self.rate_limit_checked
+            else self._check_rate_limit(self.event.get_sender_id())
+        )
         if wait > 0:
             logger.debug(
                 f"{LOG_PREFIX} 搜索请求触发频率限制: retry_after_seconds={wait}"
@@ -154,17 +257,17 @@ class SearchExecution:
                 f"本次请求 {requested_count} 张，插件单次上限为 {self.max_count} 张。"
             )
         if self.tool and (
-            not self.sender_id or (charge_requested and self.wallet is None)
+            not self.sender_id or (self.charge.unit_cost > 0 and self.charge.wallet is None)
         ):
             self.result.message = "发图服务暂不可用，本次未执行。"
             return False
-        if self.charging:
+        if self.charge.charging:
             if self.tool:
                 try:
-                    profile = await self.wallet.find_profile(self.sender_id)
+                    profile = await self.charge.wallet.find_profile(self.sender_id)
                     affordable = (
                         profile.coins if profile is not None else 0
-                    ) // self.unit_cost
+                    ) // self.charge.unit_cost
                 except Exception as exc:
                     logger.warning(
                         f"{LOG_PREFIX} Tool 余额读取失败，请求已拒绝: error_type={type(exc).__name__}"
@@ -182,31 +285,25 @@ class SearchExecution:
                         f"现在的金币只够取 {self.count} 张，这次先取这些。"
                     )
             else:
-                balance_error = await self.plugin._p_balance_error(
-                    self.sender_id, self.count, unit_cost=self.unit_cost
-                )
+                balance_error = await self._balance_error(self.sender_id, self.count)
                 if balance_error:
                     self.result.message = balance_error
                     return False
         try:
-            self.policy = await self.plugin._content_safety_policy(self.event)
-            if self.tag and await self.plugin._blocked_query_term(
-                self.tag, self.policy
-            ):
+            self.policy = await resolve_content_safety_policy(self.plugin, self.event)
+            if self.tag and blocked_query_term(self.tag, self.policy):
                 self.result.message = "🚫 搜索词不符合内容安全要求"
                 return False
         except RuntimeError:
             self.result.message = "🚫 内容安全服务暂不可用，本次请求已拒绝"
             return False
-        self.timeout_sec = self.plugin._cfg_float("request_timeout", 30.0, 5.0, 120.0)
-        self.quality = self.plugin._cfg_str("image_quality", "original")
-        size_limit_mb = self.plugin._cfg_float(
-            "auto_downgrade_original_mb", DEFAULT_IMAGE_SIZE_LIMIT_MB, 0.0, 25.0
-        )
+        self.timeout_sec = opts.request_timeout
+        self.quality = opts.image_quality
+        size_limit_mb = opts.auto_downgrade_original_mb
         self.size_limit_bytes = self.selection.size_limit_bytes(
             int(size_limit_mb * 1024 * 1024)
         )
-        self.filter_manga = self.plugin._cfg_bool("filter_manga", True)
+        self.filter_manga = opts.filter_manga
         return True
 
     async def _load_candidates(self):
@@ -249,22 +346,11 @@ class SearchExecution:
             f" candidate_count={self.raw_count}"
             f" pixiv_next_page={'yes' if continuation is not None else 'no'}"
         )
-        if self.filter_manga:
-            self.illusts = self.plugin._filter_manga(self.illusts)
         try:
-            self.illusts = await self.plugin._filter_blacklisted_illusts(
-                self.illusts, self.policy
-            )
+            self.illusts = await self._filter_batch(self.illusts)
         except RuntimeError:
             self.result.message = "🚫 内容安全服务暂不可用，本次请求已拒绝"
             return False
-        self.illusts = [
-            item
-            for item in self.illusts
-            if self.candidate_stream is not None
-            or self.selection.matches_dimensions(item.get("width"), item.get("height"))
-        ]
-        self.pick_count = min(self.count, len(self.illusts))
         self.pending_illust_ids: set[str] = set()
         self.sent_illust_ids: set[str] = set()
         self.unknown_illust_ids: set[str] = set()
@@ -275,12 +361,9 @@ class SearchExecution:
         )
         self.downloaded: list[tuple[dict, str, str, int]] = []
         self.temp_paths: list[str] = []
-        self.image_sources: dict[str, str] = {}
-        self.pending_suffix = (
-            ":explicit_pending"
-            if self.candidate_stream is not None
+        self.explicit_artwork = (
+            self.candidate_stream is not None
             and self.candidate_stream.query.mode == "artwork"
-            else ""
         )
         self.attempted_ids: set[str] = set()
         self.batch_attempts = 1 + int(self.source_request.retried_first_page)
@@ -300,19 +383,34 @@ class SearchExecution:
             self.failure_message = "本次未获取到可发送的图片。"
         return True
 
-    async def _fetch_batch(self):
+    async def _filter_batch(self, items: list[dict]) -> list[dict]:
+        if self.candidate_stream is not None:
+            # 显式 Pixiv 查询已在 next_batch 按目标页和安全策略过滤。
+            return items
+        if self.filter_manga:
+            items = filter_manga(items)
+        items = filter_blacklisted_illusts(items, self.policy)
+        return [
+            item for item in items
+            if self.selection.matches_dimensions(item.get("width"), item.get("height"))
+        ]
+
+    async def _fetch_batch(self, offset: int = 0):
         """获取下一批候选，沿用当前入口的来源与游标。"""
         if self.candidate_stream is None:
-            return await self.plugin._fetch_source_candidates(
+            fetcher = getattr(self.plugin, "fetch_source_candidates", None) or getattr(
+                self.plugin, "_fetch_source_candidates"
+            )
+            return await fetcher(
                 self.event, self.tag, count=SEARCH_BATCH_SIZE, policy=self.policy,
-                request_state=self.source_request,
+                request_state=self.source_request, offset=offset,
             )
         before = self.candidate_stream.raw_count
         items = await self.candidate_stream.next_batch()
         return (
             items,
             self.candidate_stream.raw_count - before,
-            self.candidate_stream.source_key,
+            "pixiv",
         )
 
     async def _download_images(self):
@@ -336,7 +434,6 @@ class SearchExecution:
                     self.queue = await self._pick_candidates(
                         remaining,
                         min(self.count - len(self.downloaded), len(remaining)),
-                        raw_count=self.raw_count,
                     )
                 if not self.queue:
                     await self._save_next_page()
@@ -346,19 +443,8 @@ class SearchExecution:
                     ) or (self.candidate_stream is None and self.source_request.exhausted):
                         break
                     try:
-                        fetch = (
-                            self._fetch_batch()
-                            if self.candidate_stream is not None
-                            else self.plugin._fetch_source_candidates(
-                                self.event,
-                                self.tag,
-                                count=SEARCH_BATCH_SIZE,
-                                offset=self.transient_offset
-                                if self.plugin.image_index is None
-                                else 0,
-                                policy=self.policy,
-                                request_state=self.source_request,
-                            )
+                        fetch = self._fetch_batch(
+                            offset=self.transient_offset if self._image_index() is None else 0
                         )
                         (
                             self.illusts,
@@ -368,19 +454,7 @@ class SearchExecution:
                             fetch, timeout=max(0, self.deadline - time.monotonic())
                         )
                         self.upstream_candidates_seen += self.raw_count
-                        if self.filter_manga:
-                            self.illusts = self.plugin._filter_manga(self.illusts)
-                        self.illusts = await self.plugin._filter_blacklisted_illusts(
-                            self.illusts, self.policy
-                        )
-                        self.illusts = [
-                            item
-                            for item in self.illusts
-                            if self.candidate_stream is not None
-                            or self.selection.matches_dimensions(
-                                item.get("width"), item.get("height")
-                            )
-                        ]
+                        self.illusts = await self._filter_batch(self.illusts)
                     except Exception as exc:
                         logger.warning(
                             f"{LOG_PREFIX} 发图候选补取失败: error_type={type(exc).__name__}"
@@ -401,7 +475,7 @@ class SearchExecution:
             path = ""
             try:
                 path, actual_q, file_size = await asyncio.wait_for(
-                    self.plugin.downloader.download_for_send(
+                    self._downloader().download_for_send(
                         illust,
                         self.quality,
                         timeout=self.timeout_sec,
@@ -442,16 +516,15 @@ class SearchExecution:
                 if not download_ready:
                     cleanup(path)
                 item_id = str(illust.get("id") or "")
+                image_index = self._image_index()
                 if (
                     not download_ready
-                    and self.plugin.image_index is not None
+                    and image_index is not None
                     and (item_id in self.pending_illust_ids)
                 ):
                     try:
-                        await self.plugin.image_index.release_usage(
-                            scope=self.plugin._event_scope(self.event),
-                            source_key=self.image_sources[item_id]
-                            + self.pending_suffix,
+                        await image_index.release_usage(
+                            scope=event_scope(self.event),
                             illust_id=item_id,
                             feature="normal_pending",
                             owner=self.claim_owner,
@@ -469,39 +542,41 @@ class SearchExecution:
         return True
 
     async def _save_next_page(self):
+        image_index = self._image_index()
         if (
-            self.plugin.image_index is not None and self.candidate_stream is None
+            image_index is not None and self.candidate_stream is None
             and self.source_request.source == "pixiv"
         ):
             try:
-                await self.plugin.image_index.save_page_cursor(
-                    self.plugin._event_scope(self.event), self.source_key,
+                await image_index.save_page_cursor(
+                    event_scope(self.event), self.source_key,
                     self.source_request.next_params,
                 )
             except Exception as exc:
                 logger.warning(f"{LOG_PREFIX} 保存图片源续页位置失败: error_type={type(exc).__name__}")
 
-    async def _pick_candidates(self, items, amount, *, raw_count=0):
+    async def _pick_candidates(self, items, amount):
         """等待去重占用结果，再记录本次待清理状态。"""
+        image_index = self._image_index()
         extra = (
             {
                 "ordered": True,
-                "allow_repeat": self.candidate_stream.query.mode == "artwork",
+                "allow_repeat": self.explicit_artwork,
             }
             if self.candidate_stream is not None
             else {}
         )
-        if self.plugin.image_index is not None:
+        if image_index is not None:
             extra["owner"] = self.claim_owner
+        picker = getattr(self.plugin, "pick_illusts", None) or getattr(
+            self.plugin, "_pick_illusts"
+        )
         # 占用可能在线程内落库；取消后仍等待结果，再交给统一清理。
         pick_task = asyncio.create_task(
-            self.plugin._pick_illusts(
+            picker(
                 self.event,
                 items,
                 amount,
-                source_key=self.source_key,
-                dedupe_enabled=True,
-                raw_count=raw_count,
                 **extra,
             )
         )
@@ -516,8 +591,7 @@ class SearchExecution:
                     raise
         for item in picked:
             item_id = str(item.get("id") or "")
-            self.image_sources[item_id] = self.source_key
-            if self.plugin.image_index is not None and item_id:
+            if image_index is not None and item_id:
                 self.pending_illust_ids.add(item_id)
         if cancelled:
             raise asyncio.CancelledError
@@ -535,11 +609,20 @@ class SearchExecution:
 
     async def _send_images(self):
         """按本次发送方式提交已下载图片。"""
-        use_forward = self.plugin._should_use_forward(
-            downloaded_count=len(self.downloaded),
-            threshold=self.forward_threshold,
-            platform_name=self.event.get_platform_name(),
+        forward_fn = getattr(self.plugin, "should_use_forward", None) or getattr(
+            self.plugin, "_should_use_forward", None
         )
+        if callable(forward_fn):
+            use_forward = forward_fn(
+                downloaded_count=len(self.downloaded),
+                threshold=self.forward_threshold,
+                platform_name=self.event.get_platform_name(),
+            )
+        else:
+            use_forward = (
+                self.event.get_platform_name() == AIOCQHTTP_PLATFORM
+                and len(self.downloaded) > self.forward_threshold
+            )
         if use_forward:
             raw_self_id = self.event.get_self_id()
             self_id = "0" if raw_self_id is None else str(raw_self_id)
@@ -591,7 +674,7 @@ class SearchExecution:
                 self.event,
                 content,
                 context=context,
-                plugin=self.plugin,
+                plugin=self._delivery_host(),
                 delivery_meta=delivery_meta,
             )
         except DeliveryNotSubmitted:
@@ -624,7 +707,7 @@ class SearchExecution:
                 for offset, (illust, *_rest) in enumerate(images)
             ]
             self.result.artworks.extend(batch_summaries)
-            recent = getattr(self.plugin, "recent_artworks", None)
+            recent = self._recent_artworks()
             if recent is not None and batch_summaries:
                 session = str(getattr(self.event, "unified_msg_origin", "") or "").strip()
                 mid = delivery_meta.get("message_id")
@@ -654,13 +737,15 @@ class SearchExecution:
             ):
                 self.retained_paths.update((path for _, path, *_ in images))
             self.sent_illust_ids.update(ids)
+            recorder = getattr(self.plugin, "record_image_usage", None) or getattr(
+                self.plugin, "_record_image_usage"
+            )
             for illust, *_ in images:
-                await self.plugin._record_image_usage(
+                await recorder(
                     self.event,
-                    self.image_sources[str(illust.get("id") or "")],
                     illust,
                     feature="normal",
-                    user_id=str(self.event.get_sender_id() or ""),
+                    user_id=self.sender_id,
                     keep_pending=keep_pending,
                     owner=self.claim_owner,
                 )
@@ -695,11 +780,11 @@ class SearchExecution:
     async def _settle_and_cleanup(self):
         """按提交结果结算，保留送达未知的文件和去重占用。"""
         try:
-            if self.charging and self.sent_illust_ids:
-                total_cost = self.unit_cost * len(self.sent_illust_ids)
+            if self.charge.charging and self.sent_illust_ids:
+                total_cost = self.charge.unit_cost * len(self.sent_illust_ids)
                 self.result.settlement = "unknown"
                 try:
-                    result = await self.wallet.spend_coins(
+                    result = await self.charge.wallet.spend_coins(
                         user_id=self.sender_id, cost=total_cost
                     )
                     if not result.success:
@@ -722,8 +807,8 @@ class SearchExecution:
                             )
                     else:
                         self.result.settlement = "completed"
-                        after = result.profile.coins // self.unit_cost
-                        before = (result.profile.coins + total_cost) // self.unit_cost
+                        after = result.profile.coins // self.charge.unit_cost
+                        before = (result.profile.coins + total_cost) // self.charge.unit_cost
                         if (
                             self.tool
                             and (not self.result.notice)
@@ -756,21 +841,21 @@ class SearchExecution:
                         f"{LOG_PREFIX} /p 金币结算调用异常，扣费状态待核对: error_type={type(exc).__name__}"
                     )
         finally:
+            downloader = self._downloader()
             for p in self.temp_paths:
                 if p in self.retained_paths:
-                    self.plugin.downloader.defer_cleanup(p)
+                    downloader.defer_cleanup(p)
                 else:
                     cleanup(p)
-            if self.pending_illust_ids and self.plugin.image_index is not None:
+            image_index = self._image_index()
+            if self.pending_illust_ids and image_index is not None:
                 releasable = self.pending_illust_ids - self.unknown_illust_ids
-                if not self.pending_suffix:
+                if not self.explicit_artwork:
                     releasable -= self.sent_illust_ids
                 for illust_id in releasable:
                     try:
-                        await self.plugin.image_index.release_usage(
-                            scope=self.plugin._event_scope(self.event),
-                            source_key=self.image_sources[illust_id]
-                            + self.pending_suffix,
+                        await image_index.release_usage(
+                            scope=event_scope(self.event),
                             illust_id=illust_id,
                             feature="normal_pending",
                             owner=self.claim_owner,

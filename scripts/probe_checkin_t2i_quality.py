@@ -20,15 +20,16 @@ from astrbot.core import html_renderer  # noqa: E402
 from astrbot_plugin_get_px.checkin.card import (  # noqa: E402
     CHECKIN_CARD_HEIGHT,
     CHECKIN_CARD_WIDTH,
-    CardBackground,
     build_checkin_card_data,
     get_checkin_card_template,
 )
-from astrbot_plugin_get_px.checkin.quality import (  # noqa: E402
+from astrbot_plugin_get_px.checkin.models import (  # noqa: E402
     CHECKIN_JPEG_QUALITY,
     CHECKIN_RENDER_TIERS,
+    CardBackground,
+    CheckinProfile,
+    CheckinRecord,
 )
-from scripts.generate_checkin_event_matrix import Scenario, make_profile, make_record  # noqa: E402
 
 
 def _fixture_background(output_dir: Path) -> Path:
@@ -48,15 +49,21 @@ def _fixture_background(output_dir: Path) -> Path:
 
 
 def _render_data(background_path: Path) -> dict[str, Any]:
-    scenario = Scenario(
-        "quality-probe",
-        "T2I quality probe",
-        date_key="2026-07-20",
+    date_key = "2026-07-20"
+    timestamp = f"{date_key}T08:00:00+08:00"
+    profile = CheckinProfile(
+        user_id="10001",
+        coins=321,
+        affection=66.6,
         total_days=12,
         streak_days=5,
-        affection=66.6,
-        username="T2I 测试用户",
-        streak_event=False,
+        last_checkin_date=date_key,
+        boost_start_date="",
+        boost_until_date="",
+        repeat_penalty_date="",
+        repeat_penalty_total=0.0,
+        created_at=timestamp,
+        updated_at=timestamp,
     )
     background = CardBackground(
         image_path=str(background_path),
@@ -67,9 +74,35 @@ def _render_data(background_path: Path) -> dict[str, Any]:
         author="测试画师",
         quality="large",
     )
+    record = CheckinRecord(
+        date_key=date_key,
+        user_id=profile.user_id,
+        username="T2I 测试用户",
+        bot_name="Neko",
+        base_coins=80,
+        bonus_coins=20,
+        coins_reward=100,
+        base_affection=0.6,
+        bonus_affection=0.4,
+        affection_reward=1.0,
+        boost_active=False,
+        boost_multiplier=1.0,
+        total_coins_after=profile.coins,
+        total_affection_after=profile.affection,
+        total_days_after=profile.total_days,
+        streak_days_after=profile.streak_days,
+        note="",
+        background_mode=background.mode,
+        background_source=background.source,
+        background_illust_id=background.illust_id,
+        background_title=background.title,
+        background_author=background.author,
+        created_at=timestamp,
+        updated_at=timestamp,
+    )
     return build_checkin_card_data(
-        profile=make_profile(scenario),
-        record=make_record(scenario),
+        profile=profile,
+        record=record,
         bot_name="Neko",
         background=background,
         user_title="今日旅人",

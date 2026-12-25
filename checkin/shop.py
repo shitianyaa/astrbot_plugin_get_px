@@ -1,124 +1,87 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, replace
 from pathlib import Path
+import uuid
 
 from astrbot.api import logger
 from astrbot.api.all import Image, Plain
 from astrbot.api.event import AstrMessageEvent
 
-from .application import checkin_enabled_for_event
-from .card import CardBackground, _file_to_data_url
-from .models import BOOST_PRODUCTS
-from .rules import boost_status_text
-from .store import CheckinStore
-from .themes import (
-    CHECKIN_THEMES,
+from ..async_utils import finish_on_cancel
+from ..pixiv.delivery import DeliveryNotSubmitted, DeliveryStatus, send_once
+from ..pixiv.downloader import cleanup
+from .application import (
+    CheckinQueryService,
+    CheckinService,
+    build_checkin_shop_items as build_checkin_shop_items,  # 保留原目录构建入口
+    cache_online_background,
+    checkin_enabled_for_event,
+    exclude_checkin_message,
+    read_checkin_options,
+)
+from .background import read_safety_policy, resolve_dep
+from .card import BackgroundEncodingError, CheckinRenderer, inline_online_background
+from .models import (
+    CardBackground,
     DEFAULT_CHECKIN_THEME_ID,
-    get_checkin_theme,
+    normalize_checkin_render_tier,
     resolve_checkin_theme,
 )
-
-try:
-    from ..pixiv.delivery import DeliveryNotSubmitted, DeliveryStatus, send_once
-    from ..pixiv.downloader import cleanup
-except ImportError:  # Direct imports used by the test suite.
-    from pixiv.delivery import DeliveryNotSubmitted, DeliveryStatus, send_once
-    from pixiv.downloader import cleanup
+from .rules import boost_status_text
+from .store import CheckinStore
 
 
 LOG_PREFIX = "[GetPx]"
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 
 
-@dataclass(frozen=True)
-class CheckinShopItem:
-    """A displayable shop entry with a stable identifier."""
+class CheckinShopService:
+    """Shop catalog display, boost/theme purchases, and paid background refresh."""
 
-    item_id: str
-    category: str
-    command: str
-    name: str
-    price: int
+    def __init__(
+        self,
+        host,
+        *,
+        query_service: CheckinQueryService | None = None,
+        checkin_service: CheckinService | None = None,
+        renderer: CheckinRenderer | None = None,
+    ):
+        self.host = host
+        if checkin_service is not None:
+            self.checkin_service = checkin_service
+        else:
+            wired = resolve_dep(host, "checkin_service")
+            self.checkin_service = (
+                wired if wired is not None else CheckinService(host, renderer=renderer)
+            )
+        if renderer is not None:
+            self.renderer = renderer
+        else:
+            self.renderer = self.checkin_service.renderer
+        if query_service is not None:
+            self.query_service = query_service
+        else:
+            wired = resolve_dep(host, "checkin_queries")
+            self.query_service = wired if wired is not None else CheckinQueryService(host)
 
-    @property
-    def price_label(self) -> str:
-        return "免费" if self.price <= 0 else f"{self.price} 金币"
-
-    def render_line(self) -> str:
-        detail = f"{self.name}，" if self.name else ""
-        return f"{self.command} - {detail}{self.price_label}"
-
-
-def build_checkin_shop_items(
-    refresh_cost: int,
-    theme_cost: int = 1500,
-    quota_item: CheckinShopItem | None = None,
-) -> tuple[CheckinShopItem, ...]:
-    """Build the current catalog; add future products in this one registry."""
-    items = [
-        CheckinShopItem(
-            item_id=f"boost:{days}",
-            category="boost",
-            command=f"签到商店 加持 {days}",
-            name=f"{days} 天",
-            price=cost,
-        )
-        for days, cost in BOOST_PRODUCTS.items()
-    ]
-    items.append(
-        CheckinShopItem(
-            item_id="background:refresh",
-            category="background",
-            command="刷新背景",
-            name="",
-            price=max(0, int(refresh_cost)),
-        )
-    )
-    items.extend(
-        CheckinShopItem(
-            item_id=f"theme:{theme.theme_id}",
-            category="theme",
-            command=f"签到主题 购买 {theme.code}",
-            name=theme.name,
-            price=(
-                0
-                if theme.theme_id == DEFAULT_CHECKIN_THEME_ID
-                else max(0, int(theme_cost))
-            ),
-        )
-        for theme in CHECKIN_THEMES.values()
-        if theme.enabled
-    )
-    if quota_item is not None:
-        items.append(quota_item)
-    return tuple(items)
-
-
-class CheckinShopMixin:
-    """Shop catalog, purchases, theme selection and paid background refresh."""
-
-    async def _handle_buy_checkin_boost(self, event: AstrMessageEvent, days: str):
-        enabled, reason = await checkin_enabled_for_event(self, event)
+    async def buy_boost(self, event: AstrMessageEvent, days: str) -> str:
+        enabled, reason = await checkin_enabled_for_event(self.host, event)
         if not enabled:
-            yield event.plain_result(reason)
-            return
-        if self.checkin_store is None:
-            yield event.plain_result("签到数据尚未初始化，请稍后再试")
-            return
+            return reason
+        store = resolve_dep(self.host, "checkin_store")
+        if store is None:
+            return "签到数据尚未初始化，请稍后再试"
         if not days or not days.isdigit():
-            yield event.plain_result(
+            return (
                 "用法: 签到商店 加持 <1|3|7>\n"
                 "示例: 签到商店 加持 3"
             )
-            return
         user_id = str(event.get_sender_id() or "")
         if not user_id:
-            yield event.plain_result("无法识别用户 ID，暂时不能购买加持")
-            return
+            return "无法识别用户 ID，暂时不能购买加持"
         try:
-            purchase = await self.checkin_store.purchase_boost(
+            purchase = await store.purchase_boost(
                 user_id=user_id,
                 days=int(days),
             )
@@ -127,158 +90,21 @@ class CheckinShopMixin:
                 f"{LOG_PREFIX} 购买签到加持失败: "
                 f"error_type={type(exc).__name__}"
             )
-            yield event.plain_result("购买失败，请稍后再试")
-            return
+            return "购买失败，请稍后再试"
         lines = [purchase.message, f"当前金币: {purchase.profile.coins}"]
         if purchase.success:
             lines.append(
                 f"好感度加持: {boost_status_text(purchase.profile, CheckinStore.today_key())}"
             )
-        yield event.plain_result("\n".join(lines))
+        return "\n".join(lines)
 
-    def _omnidraw_quota_item(self) -> CheckinShopItem | None:
-        bridge = getattr(self, "_omnidraw_bridge", None)
-        if bridge is None:
-            return None
-        if not bridge.snapshot().available:
-            return None
-        unit_price = self._cfg_int("checkin_omnidraw_quota_cost", 75, 0, 300)
-        return CheckinShopItem(
-            item_id="omnidraw:quota",
-            category="omnidraw",
-            command="签到商店 生图 [张数]",
-            name="生图额度（每张）",
-            price=unit_price,
-        )
-
-    async def _handle_buy_checkin_quota(
-        self, event: AstrMessageEvent, count: str = "", *, _flow_locked: bool = False
-    ):
-        enabled, reason = await checkin_enabled_for_event(self, event)
-        if not enabled:
-            yield event.plain_result(reason)
-            return
-        if self.checkin_store is None:
-            yield event.plain_result("签到数据尚未初始化，请稍后再试")
-            return
-        if not count:
-            amount = self._cfg_int("checkin_omnidraw_quota_default", 1, 1, 50)
-        elif count.isdigit() and 1 <= int(count) <= 50:
-            amount = int(count)
-        else:
-            yield event.plain_result(
-                "用法: 签到商店 生图 [张数]\n示例: 签到商店 生图 5\n张数范围 1-50"
-            )
-            return
-        bridge = getattr(self, "_omnidraw_bridge", None)
-        if bridge is None:
-            yield event.plain_result("未检测到万象画卷插件，无法购买生图额度")
-            return
-        user_id = str(event.get_sender_id() or "")
-        if not user_id:
-            yield event.plain_result("无法识别用户 ID，暂时不能购买生图额度")
-            return
-        if not _flow_locked:
-            lock = self._checkin_flow_lock(user_id)
-            async with lock:
-                outputs = [
-                    item
-                    async for item in self._handle_buy_checkin_quota(
-                        event, count, _flow_locked=True
-                    )
-                ]
-            for output in outputs:
-                yield output
-            return
-        status = bridge.snapshot(user_id, str(event.get_group_id() or ""))
-        if not status.available:
-            yield event.plain_result("万象画卷未启用每日生图限制，暂时无法购买生图额度")
-            return
-        if status.blocked:
-            yield event.plain_result("你已被万象画卷加入黑名单，无法购买生图额度")
-            return
-        if not status.usable:
-            yield event.plain_result("你不在万象画卷可使用人员白名单内，无法购买生图额度")
-            return
-        if status.unlimited:
-            yield event.plain_result("你已是万象画卷不限额用户，无需购买生图额度")
-            return
-        daily_max = self._cfg_int("checkin_omnidraw_quota_daily_max", 10, 0, 30)
-        today = self.checkin_store.today_key()
-        if daily_max > 0:
-            purchased = await self.checkin_store.get_omnidraw_quota_purchased(
-                user_id=user_id, date_key=today
-            )
-            if purchased + amount > daily_max:
-                yield event.plain_result(
-                    f"今日生图额度购买上限 {daily_max} 张，"
-                    f"你已购买 {purchased} 张，剩余 {daily_max - purchased} 张可购。"
-                )
-                return
-        unit_price = self._cfg_int("checkin_omnidraw_quota_cost", 75, 0, 300)
-        cost = unit_price * amount
-        spend = await self.checkin_store.spend_coins(user_id=user_id, cost=cost)
-        if not spend.success:
-            yield event.plain_result(spend.message)
-            return
-        granted = await bridge.grant(
-            user_id, amount, display_name=str(event.get_sender_name() or "")
-        )
-        if not granted.granted:
-            if cost > 0:
-                try:
-                    refund = await self.checkin_store.add_coins(
-                        user_id=user_id, amount=cost
-                    )
-                    logger.warning(
-                        f"{LOG_PREFIX} 生图额度发放失败，金币已退回: "
-                        f"user_id={user_id} cost={cost} reason={granted.message or 'unknown'}"
-                    )
-                    yield event.plain_result(
-                        f"生图额度发放失败（{granted.message or '未知原因'}），"
-                        f"{refund.cost} 金币已退回，当前金币 {refund.profile.coins}。"
-                    )
-                except Exception as exc:
-                    logger.error(
-                        f"{LOG_PREFIX} 生图额度发放失败且退款异常: "
-                        f"user_id={user_id} cost={cost} "
-                        f"error_type={type(exc).__name__} reason={exc}"
-                    )
-                    yield event.plain_result(
-                        f"生图额度发放失败（{granted.message or '未知原因'}），"
-                        f"金币退款异常，请联系管理员核对（需退 {cost} 金币）。"
-                    )
-            else:
-                logger.warning(
-                    f"{LOG_PREFIX} 生图额度发放失败: "
-                    f"user_id={user_id} cost={cost} reason={granted.message or 'unknown'}"
-                )
-                yield event.plain_result(
-                    f"生图额度发放失败（{granted.message or '未知原因'}）。"
-                )
-            return
-        await self.checkin_store.add_omnidraw_quota_purchase(
-            user_id=user_id, date_key=today, amount=amount
-        )
-        yield event.plain_result(
-            f"{granted.message}\n"
-            f"当前金币: {spend.profile.coins}\n"
-            f"今日剩余生图额度: {granted.remaining} 张（当日有效）"
-        )
-
-    def _build_checkin_shop(self) -> str:
-        refresh_cost = self._cfg_int("checkin_background_refresh_cost", 100, 0, 300)
-        theme_cost = self._cfg_int("checkin_theme_cost", 1500, 0, 5000)
+    def build_shop_text(self) -> str:
+        _, _, catalog = self.query_service.shop_catalog()
         lines = [
             "签到商店",
             "金币可购买好感度加持、更新当天背景和解锁签到主题。",
         ]
-        lines.extend(
-            item.render_line()
-            for item in build_checkin_shop_items(
-                refresh_cost, theme_cost, self._omnidraw_quota_item()
-            )
-        )
+        lines.extend(item.render_line() for item in catalog)
         lines.append(
             "使用“签到主题 查看 <编号>”预览，"
             "“签到主题 列表”查看购买状态"
@@ -286,27 +112,18 @@ class CheckinShopMixin:
         lines.append("已购买主题可使用“签到主题 切换 <编号>”切换")
         return "\n".join(lines)
 
-    async def _handle_checkin_themes(self, event: AstrMessageEvent) -> str:
-        enabled, reason = await checkin_enabled_for_event(self, event)
-        if not enabled:
-            return reason
-        if self.checkin_store is None:
-            return "签到数据尚未初始化，请稍后再试"
-        user_id = str(event.get_sender_id() or "")
-        preference = await self.checkin_store.get_user_preference(user_id)
-        owned = set(await self.checkin_store.list_owned_theme_ids(user_id))
-        current = get_checkin_theme(preference.current_theme_id)
-        lines = [f"签到主题（当前：{current.name}）"]
-        for theme in CHECKIN_THEMES.values():
-            if not theme.enabled:
-                continue
-            if theme.theme_id == current.theme_id:
-                state = "当前"
-            elif theme.theme_id in owned:
-                state = "已购"
-            else:
-                state = "未购"
-            lines.append(f"[{state}] {theme.code} · {theme.name} - {theme.description}")
+    async def handle_themes(self, event: AstrMessageEvent) -> str:
+        catalog = await self.query_service.get_shop_catalog_payload(event)
+        if catalog["status"] != "ok":
+            return catalog["message"]
+        themes = catalog["themes"]
+        current = next(theme["name"] for theme in themes if theme["current"])
+        lines = [f"签到主题（当前：{current}）"]
+        for theme in themes:
+            state = "当前" if theme["current"] else "已购" if theme["owned"] else "未购"
+            lines.append(
+                f"[{state}] {theme['code']} · {theme['name']} - {theme['description']}"
+            )
         lines.append(
             "使用“签到主题 查看 <编号>”预览，"
             "“签到主题 购买 <编号>”购买"
@@ -314,8 +131,8 @@ class CheckinShopMixin:
         lines.append("已购买主题可使用“签到主题 切换 <编号>”切换")
         return "\n".join(lines)
 
-    async def _handle_checkin_theme_preview(self, event: AstrMessageEvent, value: str):
-        enabled, reason = await checkin_enabled_for_event(self, event)
+    async def handle_theme_preview(self, event: AstrMessageEvent, value: str):
+        enabled, reason = await checkin_enabled_for_event(self.host, event)
         if not enabled:
             return event.plain_result(reason)
         theme = resolve_checkin_theme(value)
@@ -338,23 +155,22 @@ class CheckinShopMixin:
             ]
         )
 
-    async def _handle_buy_checkin_theme(
-        self, event: AstrMessageEvent, value: str
-    ) -> str:
-        enabled, reason = await checkin_enabled_for_event(self, event)
+    async def handle_buy_theme(self, event: AstrMessageEvent, value: str) -> str:
+        enabled, reason = await checkin_enabled_for_event(self.host, event)
         if not enabled:
             return reason
-        if self.checkin_store is None:
+        store = resolve_dep(self.host, "checkin_store")
+        if store is None:
             return "签到数据尚未初始化，请稍后再试"
         theme = resolve_checkin_theme(value)
         if theme is None:
             return "未知主题。使用“签到主题 列表”查看主题编号。"
         if theme.theme_id == DEFAULT_CHECKIN_THEME_ID:
-            return await self._handle_select_checkin_theme(event, theme.theme_id)
+            return await self.handle_select_theme(event, theme.theme_id)
         user_id = str(event.get_sender_id() or "")
-        theme_cost = self._cfg_int("checkin_theme_cost", 1500, 0, 5000)
+        theme_cost = read_checkin_options(self.host).theme_cost
         try:
-            purchase = await self.checkin_store.purchase_theme(
+            purchase = await store.purchase_theme(
                 user_id=user_id,
                 theme_id=theme.theme_id,
                 cost=theme_cost,
@@ -374,20 +190,19 @@ class CheckinShopMixin:
             ]
         )
 
-    async def _handle_select_checkin_theme(
-        self, event: AstrMessageEvent, value: str
-    ) -> str:
-        enabled, reason = await checkin_enabled_for_event(self, event)
+    async def handle_select_theme(self, event: AstrMessageEvent, value: str) -> str:
+        enabled, reason = await checkin_enabled_for_event(self.host, event)
         if not enabled:
             return reason
-        if self.checkin_store is None:
+        store = resolve_dep(self.host, "checkin_store")
+        if store is None:
             return "签到数据尚未初始化，请稍后再试"
         theme = resolve_checkin_theme(value)
         if theme is None:
             return "未知主题。使用“签到主题 列表”查看主题编号。"
         user_id = str(event.get_sender_id() or "")
         try:
-            await self.checkin_store.select_theme(
+            await store.select_theme(
                 user_id=user_id,
                 theme_id=theme.theme_id,
             )
@@ -398,65 +213,52 @@ class CheckinShopMixin:
             "今天已经签到时，可重新发送“签到”查看新主题。"
         )
 
-    async def _handle_refresh_checkin_background(
-        self,
-        event: AstrMessageEvent,
-        *,
-        _flow_locked: bool = False,
-    ):
-        enabled, reason = await checkin_enabled_for_event(self, event)
-        if not enabled:
-            yield event.plain_result(reason)
-            return
-        if self.checkin_store is None:
-            yield event.plain_result("签到数据尚未初始化，请稍后再试")
-            return
-        if self._cfg_str("checkin_background_mode", "pixiv_daily") != "pixiv_daily":
-            yield event.plain_result("只有在线每日背景模式支持付费更新背景")
-            return
+    async def refresh_background(self, event: AstrMessageEvent) -> str | None:
         user_id = str(event.get_sender_id() or "")
-        if not user_id:
-            yield event.plain_result("无法识别用户 ID")
-            return
-        if not _flow_locked:
-            lock = self._checkin_flow_lock(user_id)
-            async with lock:
-                outputs = [
-                    item
-                    async for item in self._handle_refresh_checkin_background(
-                        event, _flow_locked=True
-                    )
-                ]
-            for output in outputs:
-                yield output
-            return
+        async with self.checkin_service.flow_lock(user_id):
+            return await self.run_refresh_background_locked(event, user_id)
 
-        record = await self.checkin_store.get_today_record(user_id)
+    async def run_refresh_background_locked(
+        self, event: AstrMessageEvent, user_id: str
+    ) -> str | None:
+        enabled, reason = await checkin_enabled_for_event(self.host, event)
+        if not enabled:
+            return reason
+        store = resolve_dep(self.host, "checkin_store")
+        if store is None:
+            return "签到数据尚未初始化，请稍后再试"
+        render_opts = self.renderer.render_options()
+        if render_opts.background_mode != "pixiv_daily":
+            return "只有在线每日背景模式支持付费更新背景"
+        if not user_id:
+            return "无法识别用户 ID"
+        record = await store.get_today_record(user_id)
         if record is None:
-            yield event.plain_result("请先完成今天的签到，再更新背景")
-            return
-        cost = self._cfg_int("checkin_background_refresh_cost", 100, 0, 300)
-        profile = await self.checkin_store.get_profile(user_id)
+            return "请先完成今天的签到，再更新背景"
+        opts = read_checkin_options(self.host)
+        cost = render_opts.background_refresh_cost
+        profile = await store.get_profile(user_id)
         if profile.coins < cost:
-            yield event.plain_result(
-                f"金币不足，需要 {cost}，当前只有 {profile.coins}。"
-            )
-            return
+            return f"金币不足，需要 {cost}，当前只有 {profile.coins}。"
 
         background: CardBackground | None = None
         claim_held = False
-        cache = getattr(self, "checkin_cache", None)
+        claim_owner = uuid.uuid4().hex
+        cache = resolve_dep(self.host, "checkin_cache")
+        downloader = resolve_dep(self.host, "downloader")
         card_path: Path | None = None
-        refresh_tier = self._configured_checkin_render_tier()
+        refresh_tier = normalize_checkin_render_tier(render_opts.quality_tier)
+        inputs = self.renderer.card_inputs(event, render_opts)
         try:
-            policy = await self._content_safety_policy(event)
+            policy = await read_safety_policy(self.host, event)
             safety_identity = policy.cache_identity()
-            background = await self._prepare_checkin_background(
+            background = await self.renderer.prepare_background(
                 event,
                 record,
                 refresh_preview=True,
                 render_tier=refresh_tier,
                 policy=policy,
+                owner=claim_owner,
             )
             claim_held = bool(
                 background is not None
@@ -468,36 +270,43 @@ class CheckinShopMixin:
                 or background is None
                 or background.illust_id == record.background_illust_id
             ):
-                yield event.plain_result("暂时没有找到新的合适背景，本次不扣金币")
-                return
-            data_url = await asyncio.to_thread(_file_to_data_url, background.image_path)
-            if not data_url:
+                return "暂时没有找到新的合适背景，本次不扣金币"
+            try:
+                background = await inline_online_background(background)
+            except BackgroundEncodingError:
                 logger.warning(
                     f"{LOG_PREFIX} 更新签到背景被拒绝: reason=background_encoding_failed"
                 )
-                yield event.plain_result("新背景无法处理，本次不扣金币，请稍后重试")
-                return
-            background = replace(background, data_url=data_url)
-            purchase = await self.checkin_store.purchase_background_refresh(
-                user_id=user_id,
-                cost=cost,
-                mode=background.mode,
-                source=background.source,
-                illust_id=background.illust_id,
-                title=background.title,
-                author=background.author,
-                quality=background.quality,
-            )
+                return "新背景无法处理，本次不扣金币，请稍后重试"
+            try:
+                purchase = await store.purchase_background_refresh(
+                    user_id=user_id,
+                    cost=cost,
+                    mode=background.mode,
+                    source=background.source,
+                    illust_id=background.illust_id,
+                    title=background.title,
+                    author=background.author,
+                    quality=background.quality,
+                )
+            except asyncio.CancelledError:
+                # SQLite 工作线程可能已提交。只认已落库的新作品，不重试扣费或发送。
+                await finish_on_cancel(
+                    self.cache_cancelled_refresh(
+                        store, cache, record, safety_identity, background
+                    )
+                )
+                raise
             if not purchase.success or purchase.record is None:
-                yield event.plain_result(purchase.message)
-                return
+                return purchase.message
 
             record = purchase.record
+            await cache_online_background(cache, record, safety_identity, background)
             profile = purchase.profile
-            record = await self._refresh_checkin_hitokoto(event, record)
-            bot_name = self._cfg_str("checkin_bot_name", "neko") or "neko"
-            user_title = await self._get_checkin_user_title(user_id)
-            card_path, actual_tier = await self._render_checkin_card_with_fallback(
+            record = await self.checkin_service.refresh_hitokoto(event, record)
+            bot_name = opts.bot_name or "neko"
+            user_title = await self.checkin_service.get_user_title(user_id)
+            card_path, actual_tier = await self.renderer.render_card_with_fallback(
                 event,
                 profile=profile,
                 record=record,
@@ -508,8 +317,9 @@ class CheckinShopMixin:
                 cache=cache,
                 policy=policy,
                 safety_identity=safety_identity,
+                inputs=inputs,
             )
-            record = await self._persist_checkin_render_tier(record, actual_tier)
+            record = await self.checkin_service.persist_render_tier(record, actual_tier)
             content = [Plain(purchase.message), Image.fromFileSystem(str(card_path))]
             if background.pixiv_caption:
                 content.append(Plain(background.pixiv_caption))
@@ -519,7 +329,7 @@ class CheckinShopMixin:
                     event,
                     content,
                     context="feature=checkin_refresh",
-                    plugin=self,
+                    plugin=self.host,
                     delivery_meta=delivery_meta,
                 )
             except DeliveryNotSubmitted:
@@ -527,43 +337,51 @@ class CheckinShopMixin:
             except asyncio.CancelledError:
                 claim_held = False
                 if cache is None:
-                    self.downloader.defer_cleanup(str(card_path))
+                    downloader.defer_cleanup(str(card_path))
                     card_path = None
                 raise
             if delivery_status is DeliveryStatus.FAILED:
                 raise RuntimeError("刷新签到卡尚未提交")
-            recent = getattr(self, "recent_artworks", None)
-            if recent is not None and delivery_meta.get("message_id"):
-                recent.record_excluded_message(
-                    str(getattr(event, "unified_msg_origin", "") or ""),
-                    delivery_meta["message_id"],
-                )
             claim_held = False
-            if delivery_status in (DeliveryStatus.ACCEPTED, DeliveryStatus.TIMED_OUT, DeliveryStatus.UNKNOWN) and cache is None:
-                self.downloader.defer_cleanup(str(card_path))
+            exclude_checkin_message(self.host, event, delivery_meta)
+            if (
+                delivery_status
+                in (
+                    DeliveryStatus.ACCEPTED,
+                    DeliveryStatus.TIMED_OUT,
+                    DeliveryStatus.UNKNOWN,
+                )
+                and cache is None
+            ):
+                downloader.defer_cleanup(str(card_path))
                 card_path = None
             if delivery_status is DeliveryStatus.UNKNOWN:
-                logger.warning(f"{LOG_PREFIX} 刷新签到卡送达未知，保留背景与卡片: delivery_status=unknown retry=no")
-                return
+                logger.warning(
+                    f"{LOG_PREFIX} 刷新签到卡送达未知，保留背景与卡片: "
+                    "delivery_status=unknown retry=no"
+                )
+                return None
             try:
-                await self._record_checkin_background(event, background)
+                await self.renderer.record_background(
+                    event, background, owner=claim_owner
+                )
             except Exception as exc:
                 logger.warning(
                     f"{LOG_PREFIX} 记录签到背景使用状态失败: "
                     f"error_type={type(exc).__name__}"
                 )
-            return
+            return None
         except Exception as exc:
             logger.warning(
                 f"{LOG_PREFIX} 更新签到背景失败: "
                 f"error_type={type(exc).__name__}"
             )
-            yield event.plain_result(
-                "更新背景失败；若金币已经扣除，重新发送“签到”可查看已保存的新背景"
-            )
+            return "更新背景失败；若金币已经扣除，重新发送“签到”可查看已保存的新背景"
         finally:
             if claim_held:
-                await self._release_checkin_background_claim(event, background)
+                await self.renderer.release_background_claim(
+                    event, background, owner=claim_owner
+                )
             if cache is None and card_path is not None:
                 cleanup(str(card_path))
             if (
@@ -572,3 +390,19 @@ class CheckinShopMixin:
                 and background.mode == "pixiv_daily"
             ):
                 cleanup(background.image_path)
+
+    @staticmethod
+    async def cache_cancelled_refresh(store, cache, original, safety_identity, background):
+        try:
+            saved = await store.get_today_record(original.user_id)
+            if (
+                saved is not None
+                and saved.date_key == original.date_key
+                and saved.background_illust_id == background.illust_id
+                and saved.background_mode == "pixiv_daily"
+            ):
+                await cache_online_background(cache, saved, safety_identity, background)
+        except Exception as exc:
+            logger.warning(
+                f"{LOG_PREFIX} 取消刷新后核对背景失败: error_type={type(exc).__name__}"
+            )

@@ -2,9 +2,17 @@
 
 from copy import deepcopy
 
-from ..pixiv.constants import MAX_IMAGE_COUNT
-from ..pixiv.query import MODES, RANKINGS, SEARCH_TARGETS
-from ..pixiv.selection import SELECTION_PARAMETERS
+import json
+
+from astrbot.api import FunctionTool, logger
+
+from ..pixiv.query import (
+    MAX_IMAGE_COUNT,
+    MODES,
+    RANKINGS,
+    SEARCH_TARGETS,
+    SELECTION_PARAMETERS,
+)
 
 MAX_TOOL_TAG_LENGTH = 48
 
@@ -228,9 +236,9 @@ USERS_DESCRIPTION = (
 
 CHECKIN_INFO_DESCRIPTION = (
     "只读查询签到系统信息，不自动建档、不签到、不扣费，遵守全局与特别分组签到开关。"
-    "scope=status查当前用户签到状态、金币、好感度、主题、称号、成就、生日、加持及万象画卷额度；"
+    "scope=status查当前用户签到状态、金币、好感度、主题、称号、成就、生日、加持；"
     "scope=ranking查当前群聊排行（today/month/streak/total，仅群聊可用，可用ranking_type和limit）；"
-    "scope=shop查商店商品目录、定价、主题拥有状态及万象画卷额度。"
+    "scope=shop查商店商品目录、定价、主题拥有状态。"
     "不执行购买或扣币；用户想购买或更换主题/称号/生日时引导使用对应指令。"
 )
 
@@ -316,3 +324,143 @@ def artwork_parameters():
 
 def user_parameters():
     return deepcopy(USER_PARAMETERS)
+
+
+# ── 取图与状态工具 ────────────────────────────────────────────────────
+
+class GetPxImageTool(FunctionTool):
+    def __init__(self, service):
+        super().__init__(
+            name="get_px_image",
+            description=IMAGE_DESCRIPTION,
+            parameters=image_parameters(),
+        )
+        self.service = service
+
+    async def call(self, context, **kwargs):
+        if not self.active:
+            return json.dumps(
+                {"message": "取图工具已停用，本次未执行。", "retry_allowed": False},
+                ensure_ascii=False,
+            )
+        try:
+            result = await self.service.image(context, kwargs)
+        except Exception as exc:
+            logger.warning(f"[GetPx] Tool 请求已拒绝: error_type={type(exc).__name__}")
+            result = {
+                "message": "参数、会话或服务状态不满足取图要求，本次未开始新的取图。",
+                "retry_allowed": isinstance(exc, ValueError),
+            }
+        return json.dumps(result, ensure_ascii=False)
+
+class GetPxContextTool(FunctionTool):
+    def __init__(self, service):
+        super().__init__(
+            name="get_px_context",
+            description=CONTEXT_DESCRIPTION,
+            parameters={
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False,
+            },
+        )
+        self.service = service
+
+    async def call(self, context, **kwargs):
+        if not self.active:
+            return json.dumps({"message": "状态工具已停用。"}, ensure_ascii=False)
+        try:
+            result = await self.service.get_context(context, kwargs)
+        except Exception as exc:
+            logger.warning(
+                f"[GetPx] Tool 状态读取失败: error_type={type(exc).__name__}"
+            )
+            result = {"message": "当前状态无法读取，不应推断免费或余额充足。"}
+        return json.dumps(result, ensure_ascii=False)
+
+
+# ── 公开查询工具 ──────────────────────────────────────────────────────
+
+class PublicQueryTool(FunctionTool):
+    async def call(self, context, **kwargs):
+        if not self.active:
+            result = {
+                "status": "unavailable",
+                "records": [],
+                "message": "公开查询工具已停用。",
+                "retry_allowed": False,
+            }
+        else:
+            result = await self.service.query(context, self.kind, kwargs)
+        return json.dumps(result, ensure_ascii=False)
+
+class GetPxArtworksTool(PublicQueryTool):
+    def __init__(self, service):
+        super().__init__(
+            name="get_px_artworks",
+            description=ARTWORKS_DESCRIPTION,
+            parameters=artwork_parameters(),
+        )
+        self.service, self.kind = service, "artworks"
+
+class GetPxUsersTool(PublicQueryTool):
+    def __init__(self, service):
+        super().__init__(
+            name="get_px_users",
+            description=USERS_DESCRIPTION,
+            parameters=user_parameters(),
+        )
+        self.service, self.kind = service, "users"
+
+
+# ── 签到与日历工具 ────────────────────────────────────────────────────
+
+class _BaseCheckinTool(FunctionTool):
+    def __init__(self, service, *, name: str, description: str, parameters: dict):
+        super().__init__(name=name, description=description, parameters=parameters)
+        self.service = service
+
+    async def _run(self, context, kwargs: dict) -> dict:
+        raise NotImplementedError
+
+    async def call(self, context, **kwargs):
+        if not self.active:
+            return json.dumps(
+                {"status": "unavailable", "message": "签到工具已停用。"},
+                ensure_ascii=False,
+            )
+        try:
+            result = await self._run(context, kwargs)
+        except Exception as exc:
+            logger.warning(
+                f"[GetPx] 签到工具执行失败: tool={self.name} error_type={type(exc).__name__}"
+            )
+            result = {
+                "status": "error",
+                "message": "当前无法完成该签到请求，请稍后再试。",
+            }
+        return json.dumps(result, ensure_ascii=False)
+
+class GetPxCheckinInfoTool(_BaseCheckinTool):
+    def __init__(self, service):
+        super().__init__(
+            service,
+            name="get_px_checkin_info",
+            description=CHECKIN_INFO_DESCRIPTION,
+            parameters=checkin_info_parameters(),
+        )
+
+    async def _run(self, context, kwargs):
+        return await self.service.checkin_info(context, kwargs)
+
+class GetPxCheckinTool(_BaseCheckinTool):
+    def __init__(self, service):
+        super().__init__(
+            service,
+            name="get_px_checkin",
+            description=CHECKIN_DESCRIPTION,
+            parameters=checkin_parameters(),
+        )
+
+    async def _run(self, context, kwargs):
+        return await self.service.checkin_action(context, kwargs)

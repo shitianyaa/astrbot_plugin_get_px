@@ -13,10 +13,7 @@ from typing import Any, Sequence
 
 from astrbot.api import logger
 
-try:
-    from ..pixiv.network import normalize_proxy_url
-except ImportError:
-    from pixiv.network import normalize_proxy_url
+from ..pixiv.network import normalize_proxy_url
 
 
 SCHEMA_PATH = Path(__file__).resolve().parents[1] / "_conf_schema.json"
@@ -25,7 +22,6 @@ PROVIDER_SPECIAL = "select_provider"
 CHECKIN_SECTIONS = ("affection", "streak", "card", "greeting")
 GROUP_CONDITIONS = {
     "checkin_shop": {"checkin_enabled": True},
-    "checkin_omnidraw": {"checkin_enabled": True},
 }
 # 跨分组字段条件仅注入管理中心快照；_conf_schema.json 保持宿主支持的同级 condition。
 FIELD_CONDITIONS = {
@@ -64,7 +60,7 @@ def _visible_groups(schema: dict[str, Any]) -> dict[str, dict[str, Any]]:
         and not group.get("invisible")
         and isinstance(group.get("items"), dict)
     }
-    # 管理中心保留六组扁平 API；宿主表单使用嵌套 Schema。忽略同名迁移占位，
+    # 管理中心保留分组扁平 API；宿主表单使用嵌套 Schema。忽略同名迁移占位，
     # 同时将父级子组的 condition 合并继承到展开后的子字段。
     basic = groups["checkin_basic"]
     fields = {}

@@ -1,14 +1,22 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from dataclasses import dataclass, field
+import json
+import time
+from typing import Any
 
+import aiohttp
 from astrbot.api import logger
 
-from .query import ArtworkQuery, QueryError
-from .network import normalize_proxy_url
-from .pagination import parse_continuation, validate_continuation
+from .network import create_http_session, normalize_proxy_url
+from .query import (
+    ArtworkQuery,
+    QueryError,
+    parse_continuation,
+    positive_id,
+    validate_continuation,
+)
 
 
 @dataclass
@@ -119,49 +127,6 @@ class PixivClient:
             return await asyncio.wait_for(awaitable, timeout=self.request_timeout)
         except asyncio.TimeoutError as exc:
             raise TimeoutError(f"Pixiv {operation}超时") from exc
-
-    async def _wait_for_with_retry(self, factory, *, operation: str):
-        """幂等请求失败时做一次轻量重试，缓解瞬时网络抖动。"""
-        try:
-            return await self._wait_for(factory(), operation=operation)
-        except Exception as exc:
-            if self._closed:
-                raise
-            logger.warning(
-                f"{LOG_PREFIX} Pixiv {operation}失败，1 秒后重试: "
-                f"error_type={type(exc).__name__}"
-            )
-            await asyncio.sleep(1.0)
-            if self._closed:
-                raise RuntimeError("Pixiv 客户端已关闭") from exc
-            return await self._wait_for(factory(), operation=operation)
-
-    async def search(self, tag: str, offset: int = 0) -> list[dict]:
-        api = await self._acquire_api()
-        try:
-            resp = await self._wait_for_with_retry(
-                lambda: api.search_illust(
-                    tag,
-                    search_target="partial_match_for_tags",
-                    sort="date_desc",
-                    offset=offset,
-                ),
-                operation="搜索请求",
-            )
-        finally:
-            await self._release_api()
-        return list(resp.get("illusts") or [])
-
-    async def recommended(self, offset: int = 0) -> list[dict]:
-        api = await self._acquire_api()
-        try:
-            resp = await self._wait_for_with_retry(
-                lambda: api.illust_recommended(offset=offset),
-                operation="推荐作品请求",
-            )
-        finally:
-            await self._release_api()
-        return list(resp.get("illusts") or [])
 
     async def illust_detail(self, illust_id: int) -> dict | None:
         api = await self._acquire_api()
@@ -291,3 +256,221 @@ class PixivClient:
                     f"{LOG_PREFIX} 关闭 Pixiv API 会话失败: "
                     f"error_type={type(exc).__name__}"
                 )
+
+
+# ── Lolicon 客户端 ────────────────────────────────────────────────────
+
+DEFAULT_API_URL = "https://api.lolicon.app/setu/v2"
+IMAGE_SIZES = ("original", "regular", "small", "thumb", "mini")
+
+@dataclass
+class LoliconClient:
+    """Small async client for the Lolicon setu API."""
+
+    exclude_ai: bool = True
+    request_timeout: float = 30.0
+    proxy_url: str = field(default="", repr=False)
+    _session: aiohttp.ClientSession | None = field(default=None, repr=False)
+    _closed: bool = field(default=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self.proxy_url = normalize_proxy_url(self.proxy_url)
+
+    @property
+    def available(self) -> bool:
+        return not self._closed
+
+    def _ensure_session(self) -> aiohttp.ClientSession:
+        if self._closed:
+            raise RuntimeError("Lolicon 客户端已关闭")
+        if self._session is None or self._session.closed:
+            self._session = create_http_session(self.proxy_url)
+        return self._session
+
+    async def fetch(
+        self,
+        *,
+        tag: str = "",
+        count: int = 20,
+        aspect_ratio: str = "",
+        r18: int = 0,
+    ) -> list[dict[str, Any]]:
+        if not self.available:
+            raise RuntimeError("Lolicon 客户端已关闭")
+        if type(r18) is not int or r18 not in (0, 2):
+            raise ValueError("r18 must be 0 or 2")
+        params: list[tuple[str, str]] = [
+            ("r18", str(r18)),
+            ("num", str(max(1, min(int(count), 20)))),
+            ("excludeAI", "true" if self.exclude_ai else "false"),
+        ]
+        params.extend(("size", size) for size in IMAGE_SIZES)
+        terms = tag.split()
+        if len(terms) > 3:
+            raise ValueError("Lolicon AND 搜索最多支持三个条件，不能丢弃条件")
+        params.extend(("tag", term) for term in terms)
+        if aspect_ratio:
+            params.append(("aspectRatio", aspect_ratio))
+
+        session = self._ensure_session()
+        timeout = aiohttp.ClientTimeout(total=self.request_timeout)
+        async with session.get(DEFAULT_API_URL, params=params, timeout=timeout) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"Lolicon API HTTP {resp.status}")
+            payload = await resp.json(content_type=None)
+        if not isinstance(payload, dict):
+            raise RuntimeError("Lolicon API 返回格式无效")
+        if payload.get("error"):
+            raise RuntimeError(str(payload["error"]))
+        return [self._normalize(item) for item in payload.get("data") or []]
+
+    async def search(
+        self,
+        tag: str,
+        *,
+        count: int = 20,
+        aspect_ratio: str = "",
+        r18: int = 0,
+    ) -> list[dict[str, Any]]:
+        return await self.fetch(
+            tag=tag, count=count, aspect_ratio=aspect_ratio, r18=r18
+        )
+
+    async def random(
+        self, *, count: int = 20, aspect_ratio: str = "", r18: int = 0
+    ) -> list[dict[str, Any]]:
+        return await self.fetch(count=count, aspect_ratio=aspect_ratio, r18=r18)
+
+    @staticmethod
+    def _normalize(item: dict[str, Any]) -> dict[str, Any]:
+        urls = item.get("urls") or {}
+        pid = str(item.get("pid") or "")
+        page = int(item.get("p") or 0)
+        page_id = f"{pid}:{page}" if pid else ""
+        tags = item.get("tags") or []
+        return {
+            "id": page_id,
+            "pid": pid,
+            "page": page,
+            "title": str(item.get("title") or "无标题"),
+            "user": {
+                "id": str(item.get("uid") or ""),
+                "name": str(item.get("author") or ""),
+            },
+            "x_restrict": 1 if item.get("r18") else 0,
+            "width": item.get("width") or 0,
+            "height": item.get("height") or 0,
+            "tags": [{"name": str(tag)} for tag in tags],
+            "ai_type": item.get("aiType", 0),
+            "type": "illust",
+            "meta_single_page": {
+                "original_image_url": str(urls.get("original") or ""),
+            },
+            "image_urls": {
+                "large": str(urls.get("regular") or ""),
+                "medium": str(urls.get("small") or ""),
+                "square_medium": str(urls.get("thumb") or urls.get("mini") or ""),
+            },
+            "_source": "lolicon",
+        }
+
+    async def close(self) -> None:
+        self._closed = True
+        session, self._session = self._session, None
+        if session is not None and not session.closed:
+            try:
+                await session.close()
+            except Exception as exc:
+                logger.warning(
+                    f"{LOG_PREFIX} Lolicon 客户端关闭失败: "
+                    f"error_type={type(exc).__name__}"
+                )
+
+
+# ── 公开作品热度客户端 ────────────────────────────────────────────────
+
+STATS_TIMEOUT = 3.0
+MAX_STATS_BYTES = 256 * 1024
+STAT_FIELDS = {
+    "likeCount": "total_likes",
+    "bookmarkCount": "total_bookmarks",
+    "viewCount": "total_view",
+}
+
+@dataclass
+class ArtworkStatsClient:
+    proxy_url: str = field(default="", repr=False)
+    _session: aiohttp.ClientSession | None = field(default=None, repr=False)
+    _closed: bool = field(default=False, repr=False)
+    _semaphore: asyncio.Semaphore = field(
+        default_factory=lambda: asyncio.Semaphore(3), repr=False
+    )
+
+    def __post_init__(self) -> None:
+        self.proxy_url = normalize_proxy_url(self.proxy_url)
+
+    def _ensure_session(self) -> aiohttp.ClientSession:
+        if self._closed:
+            raise RuntimeError("作品热度客户端已关闭")
+        if self._session is None or self._session.closed:
+            self._session = create_http_session(
+                self.proxy_url,
+                headers={"User-Agent": "Mozilla/5.0", "Referer": "https://www.pixiv.net/"},
+                cookie_jar=aiohttp.DummyCookieJar(),
+            )
+        return self._session
+
+    async def fetch(self, illust_id: str) -> dict:
+        identity = positive_id(illust_id)
+        session = self._ensure_session()
+        async with session.get(
+            f"https://www.pixiv.net/ajax/illust/{identity}",
+            allow_redirects=False,
+            timeout=aiohttp.ClientTimeout(total=STATS_TIMEOUT),
+        ) as response:
+            if response.status != 200:
+                raise ValueError("作品热度请求失败")
+            data = bytearray()
+            async for chunk in response.content.iter_chunked(16 * 1024):
+                data.extend(chunk)
+                if len(data) > MAX_STATS_BYTES:
+                    raise ValueError("作品热度响应超限")
+            payload = json.loads(data)
+        body = payload.get("body") if isinstance(payload, dict) else None
+        if (
+            not isinstance(payload, dict)
+            or payload.get("error") is not False
+            or not isinstance(body, dict)
+            or str(body.get("illustId")) != str(identity)
+        ):
+            raise ValueError("作品热度响应无效")
+        return {
+            target: body[source]
+            for source, target in STAT_FIELDS.items()
+            if type(body.get(source)) is int and body[source] >= 0
+        }
+
+    async def enrich(self, records: list[dict]) -> None:
+        by_id: dict[str, list[dict]] = {}
+        for record in records:
+            by_id.setdefault(record["id"], []).append(record)
+
+        async def update(identity, targets):
+            async with self._semaphore:
+                try:
+                    stats = await self.fetch(identity)
+                except Exception as exc:
+                    logger.warning(
+                        f"[GetPx] 作品热度补查失败: error_type={type(exc).__name__}"
+                    )
+                    return
+                for target in targets:
+                    target.update(stats)
+
+        await asyncio.gather(*(update(key, value) for key, value in by_id.items()))
+
+    async def close(self) -> None:
+        self._closed = True
+        session, self._session = self._session, None
+        if session is not None and not session.closed:
+            await session.close()
