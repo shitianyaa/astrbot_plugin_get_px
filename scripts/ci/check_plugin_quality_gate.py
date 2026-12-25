@@ -216,6 +216,7 @@ def main() -> int:
             "compileall",
             "-q",
             "main.py",
+            "async_utils.py",
             "group_safety.py",
             "checkin",
             "pixiv",

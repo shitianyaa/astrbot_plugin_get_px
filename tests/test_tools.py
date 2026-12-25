@@ -9,13 +9,15 @@ from astrbot.core.star.filter.command import CommandFilter, GreedyStr
 from astrbot.core.star.star_handler import EventType, star_handlers_registry
 
 from astrbot_plugin_get_px.checkin.application import CheckinOutcome
+from astrbot_plugin_get_px.checkin.calendar import CalendarOutcome
 from astrbot_plugin_get_px.pixiv.client import PixivPage
-from astrbot_plugin_get_px.pixiv.commands import parse_command
+from astrbot_plugin_get_px.pixiv.search import parse_command
 from astrbot_plugin_get_px.pixiv.delivery import DeliveryStatus
+from astrbot_plugin_get_px.pixiv.safety import event_scope
 from astrbot_plugin_get_px.pixiv.query import QueryError
 from astrbot_plugin_get_px.pixiv.safety import ContentSafetyPolicy
-from astrbot_plugin_get_px.pixiv.selection import ImageSelection
-from astrbot_plugin_get_px.tools.requests import EventRequests
+from astrbot_plugin_get_px.pixiv.query import ImageSelection
+from astrbot_plugin_get_px.tools.service import EventRequests
 from astrbot_plugin_get_px.tools.service import ImageToolService
 
 
@@ -235,7 +237,7 @@ async def test_explicit_target_never_substituted(
     elif reason == "filtered":
         plugin.client.public_detail = AsyncMock(return_value=illust_factory(1, x_restrict=1))
     elif reason == "busy":
-        scope = plugin._event_scope(tool_context.context.event)
+        scope = event_scope(tool_context.context.event)
         assert await image_index.claim_usage(scope=scope, illust_id="1", feature="normal_pending")
     else:
         args["targets"][0]["page"] = 2
@@ -304,13 +306,13 @@ async def test_do_checkin_uses_outcome_not_nickname(
 ):
     profile = await store.find_profile("10001")
     outcome = CheckinOutcome(status, "昵称叫签到失败", delivery, profile if status != "error" else None)
-    plugin._run_checkin = AsyncMock(return_value=outcome)
+    plugin.services.checkin_service.run_checkin = AsyncMock(return_value=outcome)
     result = await service.do_checkin(tool_context, {})
     assert result["status"] == status and result["message"] == outcome.message
     assert result.get("delivery_status") == (delivery.value if delivery else None)
     assert ("summary" in result) == (status != "error")
     assert (await service.do_checkin(tool_context, {}))["status"] == "duplicate_call"
-    plugin._run_checkin.assert_awaited_once()
+    plugin.services.checkin_service.run_checkin.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -332,6 +334,37 @@ async def test_file_dimensions_and_size_limit_enforced_before_delivery(
     assert options["size_limit_bytes"] == effective * 1024 * 1024
     assert not options["allow_quality_fallback"]
     assert plugin.config["pixiv_source"]["auto_downgrade_original_mb"] == 2
-    assert not await image_index.get_used_illust_ids(plugin._event_scope(tool_context.context.event))
+    assert not await image_index.get_used_illust_ids(event_scope(tool_context.context.event))
     sender.assert_not_awaited()
     assert (await store.find_profile("10001")).coins == 100
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outcome,expected",
+    [
+        (
+            CalendarOutcome("ok", "2026-06", "已生成并发送签到日历图。"),
+            {"status": "ok", "month": "2026-06", "message": "已生成并发送签到日历图。"},
+        ),
+        (
+            CalendarOutcome("invalid_request", "2026-13", "月份格式应为 YYYY-MM"),
+            {"status": "error", "message": "月份格式应为 YYYY-MM"},
+        ),
+        (
+            CalendarOutcome("disabled", "", "当前会话未开启签到功能"),
+            {"status": "disabled", "enabled": False, "message": "当前会话未开启签到功能"},
+        ),
+    ],
+)
+async def test_checkin_calendar_consumes_calendar_outcome(
+    plugin, service, tool_context, outcome, expected
+):
+    assert not hasattr(service, "_extract_result_texts")
+    builder = AsyncMock(return_value=outcome)
+    plugin.services.checkin_commands.build_and_send_calendar = builder
+    month = outcome.month or "2026-06"
+    result = await service.checkin_calendar(tool_context, {"month": month})
+    assert result == expected
+    builder.assert_awaited_once_with(tool_context.context.event, month)
+    assert (await service.checkin_calendar(tool_context, {"month": month}))["status"] == "duplicate_call"

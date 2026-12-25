@@ -1,6 +1,8 @@
 """统一包入口。存储、配置读取和业务流程使用实际实现，只替换外部服务。"""
 
+import os
 import sys
+import tempfile
 from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,13 +15,27 @@ from PIL import Image
 if (parent := str(Path(__file__).resolve().parents[2])) not in sys.path:
     sys.path.insert(0, parent)
 
+# AstrBot 导入时即创建宿主配置。测试不读写工作区或已配置的宿主数据。
+_host_root = tempfile.TemporaryDirectory(prefix="get-px-pytest-")
+_previous_root = os.environ.get("ASTRBOT_ROOT")
+os.environ["ASTRBOT_ROOT"] = _host_root.name
+
 from astrbot_plugin_get_px.checkin.cache import CheckinCardCache
+from astrbot_plugin_get_px.checkin.schema import upgrade_image_index_schema
 from astrbot_plugin_get_px.checkin.store import CheckinStore
 from astrbot_plugin_get_px.main import GetPxPlugin
 from astrbot_plugin_get_px.pixiv.client import PixivPage
 from astrbot_plugin_get_px.pixiv.delivery import DeliveryStatus
-from astrbot_plugin_get_px.pixiv.index import ImageIndexStore
+from astrbot_plugin_get_px.pixiv.usage import ImageIndexStore
 from astrbot_plugin_get_px.tools.service import ImageToolService
+
+
+def pytest_unconfigure():
+    if _previous_root is None:
+        os.environ.pop("ASTRBOT_ROOT", None)
+    else:
+        os.environ["ASTRBOT_ROOT"] = _previous_root
+    _host_root.cleanup()
 
 
 class Config(dict):
@@ -68,7 +84,7 @@ def store(tmp_path):
 
 @pytest.fixture
 def image_index(tmp_path):
-    index = ImageIndexStore(tmp_path)
+    index = ImageIndexStore(tmp_path, schema_upgrader=upgrade_image_index_schema)
     yield index
     index.close()
 
@@ -120,11 +136,27 @@ def event_factory():
     return make
 
 
+_UNSET = object()
+
+
 @pytest.fixture
 def plugin_factory(tmp_path, fake_config, store, image_index, illust_factory):
     sequence = count()
+    default_store = store
+    default_image_index = image_index
 
-    def make(*, items=3, config=None):
+    def make(
+        *,
+        items=3,
+        config=None,
+        store=_UNSET,
+        image_index=_UNSET,
+        client=_UNSET,
+        downloader=_UNSET,
+        checkin_cache=_UNSET,
+        checkin_greeting=_UNSET,
+        html_render=_UNSET,
+    ):
         manager = SimpleNamespace(func_list=[])
         context = SimpleNamespace(
             add_llm_tools=lambda *tools: manager.func_list.extend(tools),
@@ -134,17 +166,29 @@ def plugin_factory(tmp_path, fake_config, store, image_index, illust_factory):
         )
         plugin = GetPxPlugin(context, config if config is not None else fake_config)
         plugin.data_dir = tmp_path
-        plugin.checkin_store = store
-        plugin.image_index = image_index
-        plugin.checkin_cache = CheckinCardCache(tmp_path / "checkin_card_cache")
-        plugin.checkin_greeting = AsyncMock()
-        plugin.client = SimpleNamespace(
-            api=object(),
-            query_page=AsyncMock(
-                return_value=PixivPage([illust_factory(i + 1) for i in range(items)])
-            ),
-            public_detail=AsyncMock(side_effect=illust_factory),
-            illust_detail=AsyncMock(side_effect=illust_factory),
+        plugin.checkin_store = default_store if store is _UNSET else store
+        plugin.image_index = (
+            default_image_index if image_index is _UNSET else image_index
+        )
+        plugin.checkin_cache = (
+            CheckinCardCache(tmp_path / "checkin_card_cache")
+            if checkin_cache is _UNSET
+            else checkin_cache
+        )
+        plugin.checkin_greeting = (
+            AsyncMock() if checkin_greeting is _UNSET else checkin_greeting
+        )
+        plugin.client = (
+            SimpleNamespace(
+                api=object(),
+                query_page=AsyncMock(
+                    return_value=PixivPage([illust_factory(i + 1) for i in range(items)])
+                ),
+                public_detail=AsyncMock(side_effect=illust_factory),
+                illust_detail=AsyncMock(side_effect=illust_factory),
+            )
+            if client is _UNSET
+            else client
         )
 
         def jpeg(size):
@@ -152,17 +196,26 @@ def plugin_factory(tmp_path, fake_config, store, image_index, illust_factory):
             Image.new("RGB", size, "navy").save(path)
             return str(path)
 
-        def download(*args, **kwargs):
-            path = jpeg((80, 120))
-            return path, "original", Path(path).stat().st_size
+        if downloader is _UNSET:
+            def download(*args, **kwargs):
+                path = jpeg((80, 120))
+                return path, "original", Path(path).stat().st_size
 
-        avatar = jpeg((80, 120))
-        plugin.downloader = SimpleNamespace(
-            download_for_send=AsyncMock(side_effect=download),
-            download=AsyncMock(return_value=(avatar, Path(avatar).stat().st_size)),
-            defer_cleanup=Mock(),
+            avatar = jpeg((80, 120))
+            plugin.downloader = SimpleNamespace(
+                download_for_send=AsyncMock(side_effect=download),
+                download=AsyncMock(return_value=(avatar, Path(avatar).stat().st_size)),
+                defer_cleanup=Mock(),
+            )
+        else:
+            plugin.downloader = downloader
+
+        plugin.html_render = (
+            AsyncMock(side_effect=lambda *a, **kw: jpeg((960, 540)))
+            if html_render is _UNSET
+            else html_render
         )
-        plugin.html_render = AsyncMock(side_effect=lambda *a, **kw: jpeg((960, 540)))
+        plugin.wire_services()
         return plugin
 
     return make

@@ -20,15 +20,16 @@ from astrbot.core import html_renderer  # noqa: E402
 from astrbot_plugin_get_px.checkin.card import (  # noqa: E402
     CHECKIN_CARD_HEIGHT,
     CHECKIN_CARD_WIDTH,
-    CardBackground,
     build_checkin_card_data,
     get_checkin_card_template,
 )
-from astrbot_plugin_get_px.checkin.quality import (  # noqa: E402
+from astrbot_plugin_get_px.checkin.models import (  # noqa: E402
     CHECKIN_JPEG_QUALITY,
     CHECKIN_RENDER_TIERS,
+    CardBackground,
+    CheckinProfile,
+    CheckinRecord,
 )
-from astrbot_plugin_get_px.checkin.models import CheckinProfile, CheckinRecord  # noqa: E402
 
 
 def _fixture_background(output_dir: Path) -> Path:

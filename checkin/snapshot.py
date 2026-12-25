@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import date
 import json
 import math
+import sqlite3
 from typing import Any
 import unicodedata
 
@@ -11,9 +12,10 @@ from .models import (
     CHECKIN_SNAPSHOT_PLUGIN_NAME,
     CHECKIN_SNAPSHOT_SCHEMA_VERSION,
     CHECKIN_SNAPSHOT_SCOPE,
+    CHECKIN_THEMES,
+    DEFAULT_CHECKIN_RENDER_TIER,
+    validate_checkin_render_tier,
 )
-from .quality import DEFAULT_CHECKIN_RENDER_TIER, validate_checkin_render_tier
-from .themes import CHECKIN_THEMES
 
 
 def dump_checkin_snapshot_json(snapshot: dict[str, Any]) -> str:
@@ -461,3 +463,164 @@ def _require_boolish_int(row: dict[str, Any], key: str, location: str) -> int:
     if parsed not in (0, 1):
         raise ValueError(f"{location}.{key} 只能是 0 或 1")
     return parsed
+
+
+# ── SQLite 快照导出与导入 ─────────────────────────────────────────────
+
+_EXPORT_QUERIES: tuple[tuple[str, str], ...] = (
+    ("users", "SELECT * FROM checkin_users ORDER BY user_id"),
+    ("records", "SELECT * FROM checkin_records ORDER BY date_key, user_id"),
+    ("global_events", "SELECT * FROM checkin_global_events ORDER BY event_id"),
+    (
+        "achievements",
+        "SELECT * FROM checkin_achievements ORDER BY user_id, achievement_id",
+    ),
+    (
+        "user_themes",
+        "SELECT * FROM checkin_user_themes ORDER BY user_id, acquired_at, theme_id",
+    ),
+    (
+        "group_presence",
+        "SELECT * FROM checkin_group_presence ORDER BY date_key, group_id, user_id",
+    ),
+)
+
+_CLEAR_TABLES: tuple[str, ...] = (
+    "checkin_group_presence",
+    "checkin_records",
+    "checkin_achievements",
+    "checkin_user_themes",
+    "checkin_global_events",
+    "checkin_users",
+)
+
+_INSERT_STATEMENTS: tuple[tuple[str, str], ...] = (
+    (
+        "users",
+        """
+        INSERT INTO checkin_users (
+            user_id, coins, affection, total_days, streak_days,
+            last_checkin_date, boost_start_date, boost_until_date,
+            repeat_penalty_date, repeat_penalty_total,
+            birthday_month, birthday_day, birthday_source,
+            qq_birthday_checked, selected_title_id, current_theme_id,
+            created_at, updated_at
+        ) VALUES (
+            :user_id, :coins, :affection, :total_days, :streak_days,
+            :last_checkin_date, :boost_start_date, :boost_until_date,
+            :repeat_penalty_date, :repeat_penalty_total,
+            :birthday_month, :birthday_day, :birthday_source,
+            :qq_birthday_checked, :selected_title_id, :current_theme_id,
+            :created_at, :updated_at
+        )
+        """,
+    ),
+    (
+        "user_themes",
+        """
+        INSERT INTO checkin_user_themes
+            (user_id, theme_id, price_paid, acquired_at)
+        VALUES (:user_id, :theme_id, :price_paid, :acquired_at)
+        """,
+    ),
+    (
+        "records",
+        """
+        INSERT INTO checkin_records (
+            date_key, user_id, username, bot_name,
+            base_coins, bonus_coins, coins_reward,
+            base_affection, bonus_affection, affection_reward,
+            boost_active, boost_multiplier,
+            total_coins_after, total_affection_after,
+            total_days_after, streak_days_after,
+            note, event_key, event_label, greeting,
+            greeting_source, greeting_attribution,
+            secondary_note, template_version, theme_id, render_tier,
+            background_mode, background_source,
+            background_illust_id, background_title,
+            background_author, background_quality,
+            created_at, updated_at
+        ) VALUES (
+            :date_key, :user_id, :username, :bot_name,
+            :base_coins, :bonus_coins, :coins_reward,
+            :base_affection, :bonus_affection, :affection_reward,
+            :boost_active, :boost_multiplier,
+            :total_coins_after, :total_affection_after,
+            :total_days_after, :streak_days_after,
+            :note, :event_key, :event_label, :greeting,
+            :greeting_source, :greeting_attribution,
+            :secondary_note, :template_version, :theme_id, :render_tier,
+            :background_mode, :background_source,
+            :background_illust_id, :background_title,
+            :background_author, :background_quality,
+            :created_at, :updated_at
+        )
+        """,
+    ),
+    (
+        "global_events",
+        """
+        INSERT INTO checkin_global_events
+            (event_id, event_type, date_value, name, created_by,
+             created_at, updated_at)
+        VALUES (:event_id, :event_type, :date_value, :name,
+                :created_by, :created_at, :updated_at)
+        """,
+    ),
+    (
+        "achievements",
+        """
+        INSERT INTO checkin_achievements
+            (user_id, achievement_id, unlocked_at)
+        VALUES (:user_id, :achievement_id, :unlocked_at)
+        """,
+    ),
+    (
+        "group_presence",
+        """
+        INSERT INTO checkin_group_presence (
+            date_key, group_id, group_name, platform, user_id,
+            username, first_seen_at, last_seen_at
+        ) VALUES (
+            :date_key, :group_id, :group_name, :platform, :user_id,
+            :username, :first_seen_at, :last_seen_at
+        )
+        """,
+    ),
+)
+
+def export_snapshot(
+    conn: sqlite3.Connection, *, exported_at: str
+) -> dict[str, Any]:
+    data: dict[str, Any] = {
+        "schema_version": CHECKIN_SNAPSHOT_SCHEMA_VERSION,
+        "plugin_name": CHECKIN_SNAPSHOT_PLUGIN_NAME,
+        "scope": CHECKIN_SNAPSHOT_SCOPE,
+        "exported_at": exported_at,
+    }
+    for key, query in _EXPORT_QUERIES:
+        data[key] = [dict(row) for row in conn.execute(query).fetchall()]
+    return data
+
+def import_snapshot(
+    conn: sqlite3.Connection, normalized: dict[str, Any], *, imported_at: str
+) -> dict[str, Any]:
+    for table in _CLEAR_TABLES:
+        conn.execute(f"DELETE FROM {table}")
+    for key, statement in _INSERT_STATEMENTS:
+        rows = normalized[key]
+        if rows:
+            conn.executemany(statement, rows)
+    return {
+        "schema_version": normalized["schema_version"],
+        "plugin_name": normalized["plugin_name"],
+        "scope": normalized["scope"],
+        "users": len(normalized["users"]),
+        "records": len(normalized["records"]),
+        "global_events": len(normalized["global_events"]),
+        "achievements": len(normalized["achievements"]),
+        "user_themes": len(normalized["user_themes"]),
+        "group_presence": len(normalized["group_presence"]),
+        "exported_at": normalized["exported_at"],
+        "imported_at": imported_at,
+    }

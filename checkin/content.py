@@ -9,7 +9,7 @@ from lunar_python import Solar
 
 from .models import CheckinProfile, CheckinRecord
 from .rules import recorded_streak_event
-from .holiday import OnlineHoliday
+from .calendar import OnlineHoliday
 
 MAX_GREETING_LENGTH = 32
 MAX_SECONDARY_NOTE_LENGTH = 44

@@ -7,8 +7,14 @@ from dataclasses import dataclass, field, replace
 from astrbot.api import logger
 
 from .client import PixivPage
-from .query import ArtworkQuery, ArtworkTarget, QueryError
-from .selection import ImageSelection
+from .safety import (
+    blocked_query_term,
+    filter_blacklisted_illusts,
+    filter_manga,
+    get_service,
+    read_search_options,
+)
+from .query import ArtworkQuery, ArtworkTarget, ImageSelection, QueryError
 
 
 _GENERIC_SIMILARITY_TAGS = frozenset(
@@ -38,7 +44,7 @@ def source_order(plugin, pinned: str = "") -> tuple[str, ...]:
     """自动取源按首选顺序尝试，续页沿用已选来源。"""
     if pinned:
         return (pinned,)
-    preferred = plugin._cfg_str("preferred_image_source", "Lolicon").lower()
+    preferred = str(read_search_options(plugin).preferred_source or "Lolicon").lower()
     if preferred == "pixiv":
         return ("pixiv", "lolicon")
     if preferred != "lolicon":
@@ -158,10 +164,17 @@ class CandidateStream:
             _seed_other_pages=list(self._seed_other_pages),
         )
 
+    def _init_clients(self) -> None:
+        initializer = getattr(self.plugin, "init_client", None) or getattr(
+            self.plugin, "_init_client", None
+        )
+        if callable(initializer):
+            initializer()
+
     def client(self):
-        if getattr(self.plugin, "client", None) is None:
-            self.plugin._init_client()
-        client = getattr(self.plugin, "client", None)
+        if get_service(self.plugin, "client") is None:
+            self._init_clients()
+        client = get_service(self.plugin, "client")
         if client is None:
             raise QueryError(
                 "authentication_required", "此模式需要配置可用的 Pixiv 账号认证。"
@@ -170,11 +183,9 @@ class CandidateStream:
 
     async def filter(self, items: list[dict], *, dimensions: bool = True) -> list[dict]:
         candidates = items
-        if self.plugin._cfg_bool("filter_manga", True):
-            candidates = self.plugin._filter_manga(candidates)
-        candidates = await self.plugin._filter_blacklisted_illusts(
-            candidates, self.policy
-        )
+        if read_search_options(self.plugin).filter_manga:
+            candidates = filter_manga(candidates)
+        candidates = filter_blacklisted_illusts(candidates, self.policy)
         return [
             item
             for item in candidates
@@ -217,14 +228,14 @@ class CandidateStream:
     async def _auto(self) -> PixivPage:
         sources = source_order(self.plugin)
         if (
-            getattr(self.plugin, "lolicon_client", None) is None
-            and getattr(self.plugin, "client", None) is None
+            get_service(self.plugin, "lolicon_client") is None
+            and get_service(self.plugin, "client") is None
         ):
-            self.plugin._init_client()
+            self._init_clients()
         failed = False
         for source in sources:
-            client = getattr(
-                self.plugin, "client" if source == "pixiv" else "lolicon_client", None
+            client = get_service(
+                self.plugin, "client" if source == "pixiv" else "lolicon_client"
             )
             if client is None or (source == "lolicon" and not client.available):
                 continue
@@ -293,9 +304,7 @@ class CandidateStream:
     async def next_batch(self) -> list[dict]:
         if self.exhausted:
             return []
-        if self.query.tag and await self.plugin._blocked_query_term(
-            self.query.tag, self.policy
-        ):
+        if self.query.tag and blocked_query_term(self.query.tag, self.policy):
             raise QueryError("filtered", "关键词不符合当前内容安全要求。")
         if self.query.mode == "related" and not self.started:
             seed = await self.client().public_detail(self.query.illust_id)

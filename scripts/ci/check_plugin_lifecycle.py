@@ -440,6 +440,8 @@ async def run_lifecycle_check(
     baseline_stars: tuple[object, ...] | None = None
     registered_plugin_name: str | None = None
     phase = "setup"
+    # 只有本次检查首次导入的宿主才归本脚本管理，不能关闭调用方已有的实例。
+    owns_core = "astrbot.core" not in sys.modules
     previous_root = os.environ.get("ASTRBOT_ROOT")
     previous_reload = os.environ.get("ASTRBOT_RELOAD")
     inserted_paths: list[str] = []
@@ -535,6 +537,23 @@ async def run_lifecycle_check(
                 _assert_no_runtime_residue(baseline, runtime.snapshot_state())
             except _CATCHABLE_ERRORS as error:
                 cleanup_errors.append(("resource cleanup", error))
+
+        # 必须在残留断言之后关闭宿主全局资源。否则 Windows 无法移除
+        # data_v4.db，aiosqlite 工作者也可能阻止检查进程退出。
+        core = sys.modules.get("astrbot.core") if owns_core else None
+        if core is not None:
+            engine = getattr(getattr(core, "db_helper", None), "engine", None)
+            for name, close in (
+                ("preferences", getattr(getattr(core, "sp", None), "close", None)),
+                ("database", getattr(engine, "dispose", None)),
+            ):
+                if callable(close):
+                    try:
+                        result = close()
+                        if inspect.isawaitable(result):
+                            await result
+                    except _CATCHABLE_ERRORS as error:
+                        cleanup_errors.append((f"host {name}", error))
 
         _remove_sys_path(inserted_paths)
         if previous_root is None:

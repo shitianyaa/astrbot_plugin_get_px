@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -165,3 +166,225 @@ class CoinSpendResult:
     profile: CheckinProfile
     cost: int
     message: str
+
+
+@dataclass(frozen=True)
+class CardBackground:
+    image_path: str = ""
+    mode: str = ""
+    source: str = ""
+    illust_id: str = ""
+    title: str = ""
+    author: str = ""
+    illust: dict[str, Any] | None = None
+    quality: str = ""
+    file_size: int = 0
+    # 付费刷新在扣费前验证，渲染时复用，避免再次读取和压缩。
+    data_url: str | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def pixiv_caption(self) -> str:
+        if not self.illust_id:
+            return ""
+        label = self.title or "无标题"
+        if self.author:
+            label = f"{label} / {self.author}"
+        return f"背景：{label} (ID: {self.illust_id})"
+
+
+# ── 签到主题定义 ──────────────────────────────────────────────────────
+
+DEFAULT_CHECKIN_THEME_ID = "default"
+
+@dataclass(frozen=True)
+class CheckinTheme:
+    theme_id: str
+    code: str
+    name: str
+    version: int
+    description: str
+    price: int
+    enabled: bool = True
+    kicker: str = ""
+    seal: str = ""
+    placeholder_title: str = ""
+
+    @property
+    def template_version(self) -> str:
+        return f"{self.theme_id}:{self.version}"
+
+    def template_dir(self, plugin_root: Path) -> Path:
+        return plugin_root / "templates" / "checkin_themes" / self.theme_id
+
+    def preview_path(self, plugin_root: Path) -> Path:
+        return self.template_dir(plugin_root) / "preview.png"
+
+CHECKIN_THEMES: dict[str, CheckinTheme] = {
+    "default": CheckinTheme(
+        theme_id="default",
+        code="00",
+        name="米白",
+        version=1,
+        description="默认米白主题",
+        price=0,
+    ),
+    "blue": CheckinTheme(
+        theme_id="blue",
+        code="01",
+        name="浅蓝",
+        version=1,
+        description="浅蓝主题",
+        price=1500,
+    ),
+    "red": CheckinTheme(
+        theme_id="red",
+        code="02",
+        name="红黑",
+        version=1,
+        description="红黑主题",
+        price=1500,
+    ),
+    "yellow": CheckinTheme(
+        theme_id="yellow",
+        code="03",
+        name="黄黑",
+        version=1,
+        description="黄黑主题",
+        price=1500,
+    ),
+    "spring": CheckinTheme(
+        theme_id="spring",
+        code="04",
+        name="新柳",
+        version=1,
+        description="新柳入春的青绿古风主题",
+        price=1500,
+        kicker="新柳入卷 · 春日签到",
+        seal="春册",
+        placeholder_title="春山未远",
+    ),
+    "summer": CheckinTheme(
+        theme_id="summer",
+        code="05",
+        name="荷风",
+        version=1,
+        description="荷风送香的青碧夏日主题",
+        price=1500,
+        kicker="荷风送香 · 夏日签到",
+        seal="夏册",
+        placeholder_title="荷塘未满",
+    ),
+    "autumn": CheckinTheme(
+        theme_id="autumn",
+        code="06",
+        name="丹枫",
+        version=1,
+        description="丹枫入卷的赭金秋日主题",
+        price=1500,
+        kicker="丹枫入卷 · 秋日签到",
+        seal="秋册",
+        placeholder_title="秋山未远",
+    ),
+    "winter": CheckinTheme(
+        theme_id="winter",
+        code="07",
+        name="寒梅",
+        version=1,
+        description="疏梅映雪的墨蓝冬日主题",
+        price=1500,
+        kicker="疏梅映雪 · 冬日签到",
+        seal="冬册",
+        placeholder_title="雪意未浓",
+    ),
+}
+
+def resolve_checkin_theme(value: object) -> CheckinTheme | None:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    normalized = raw.lower()
+    direct = CHECKIN_THEMES.get(normalized)
+    if direct is not None:
+        return direct
+    if normalized.isdigit():
+        normalized = normalized.zfill(2)
+    for theme in CHECKIN_THEMES.values():
+        if normalized == theme.code or raw == theme.name:
+            return theme
+    return None
+
+def get_checkin_theme(theme_id: object) -> CheckinTheme:
+    return resolve_checkin_theme(theme_id) or CHECKIN_THEMES[DEFAULT_CHECKIN_THEME_ID]
+
+
+# ── 签到卡渲染画质档位 ────────────────────────────────────────────────
+
+CHECKIN_RENDER_TIER_ECONOMY = "省流量"
+CHECKIN_RENDER_TIER_CLEAR = "清晰"
+CHECKIN_RENDER_TIER_ULTIMATE = "极致"
+DEFAULT_CHECKIN_RENDER_TIER = CHECKIN_RENDER_TIER_ECONOMY
+CHECKIN_JPEG_QUALITY = 95
+
+@dataclass(frozen=True)
+class CheckinRenderTier:
+    name: str
+    background_quality: str
+    scale_level: str | None
+    expected_size: tuple[int, int]
+
+CHECKIN_RENDER_TIERS: dict[str, CheckinRenderTier] = {
+    CHECKIN_RENDER_TIER_ECONOMY: CheckinRenderTier(
+        name=CHECKIN_RENDER_TIER_ECONOMY,
+        background_quality="medium",
+        scale_level=None,
+        expected_size=(960, 540),
+    ),
+    CHECKIN_RENDER_TIER_CLEAR: CheckinRenderTier(
+        name=CHECKIN_RENDER_TIER_CLEAR,
+        background_quality="large",
+        scale_level="high",
+        expected_size=(1248, 702),
+    ),
+    CHECKIN_RENDER_TIER_ULTIMATE: CheckinRenderTier(
+        name=CHECKIN_RENDER_TIER_ULTIMATE,
+        background_quality="large",
+        scale_level="ultra",
+        expected_size=(1728, 972),
+    ),
+}
+
+_TIER_ALIASES = {
+    "economy": CHECKIN_RENDER_TIER_ECONOMY,
+    "low": CHECKIN_RENDER_TIER_ECONOMY,
+    "normal": CHECKIN_RENDER_TIER_ECONOMY,
+    "clear": CHECKIN_RENDER_TIER_CLEAR,
+    "high": CHECKIN_RENDER_TIER_CLEAR,
+    "ultimate": CHECKIN_RENDER_TIER_ULTIMATE,
+    "ultra": CHECKIN_RENDER_TIER_ULTIMATE,
+}
+
+_FALLBACK_ORDER = (
+    CHECKIN_RENDER_TIER_ULTIMATE,
+    CHECKIN_RENDER_TIER_CLEAR,
+    CHECKIN_RENDER_TIER_ECONOMY,
+)
+
+def normalize_checkin_render_tier(value: object) -> str:
+    raw = str(value or "").strip()
+    if raw in CHECKIN_RENDER_TIERS:
+        return raw
+    return _TIER_ALIASES.get(raw.lower(), DEFAULT_CHECKIN_RENDER_TIER)
+
+def validate_checkin_render_tier(value: object) -> str:
+    raw = str(value or "").strip()
+    if raw not in CHECKIN_RENDER_TIERS:
+        raise ValueError(f"invalid check-in render tier: {raw!r}")
+    return raw
+
+def get_checkin_render_tier(value: object) -> CheckinRenderTier:
+    return CHECKIN_RENDER_TIERS[normalize_checkin_render_tier(value)]
+
+def checkin_render_fallbacks(value: object) -> tuple[CheckinRenderTier, ...]:
+    normalized = normalize_checkin_render_tier(value)
+    start = _FALLBACK_ORDER.index(normalized)
+    return tuple(CHECKIN_RENDER_TIERS[name] for name in _FALLBACK_ORDER[start:])

@@ -19,7 +19,8 @@ from zoneinfo import ZoneInfo
 from astrbot.api import logger
 from PIL import Image
 
-from .card import CardBackground
+from ..async_utils import run_locked_io
+from .models import CardBackground
 
 
 LOG_PREFIX = "[GetPx]"
@@ -133,33 +134,9 @@ class CheckinCardCache:
 
                 rendered = renderer()
                 source = await rendered if inspect.isawaitable(rendered) else rendered
-                worker = asyncio.create_task(
-                    asyncio.to_thread(
-                        self._store_sync,
-                        Path(source),
-                        final_path,
-                        expected_size,
-                    )
+                stored = await run_locked_io(
+                    self._store_sync, Path(source), final_path, expected_size
                 )
-                cancelled = False
-                while not worker.done():
-                    try:
-                        result = await asyncio.shield(worker)
-                    except asyncio.CancelledError:
-                        cancelled = True
-                    else:
-                        break
-
-                if cancelled:
-                    try:
-                        worker.result()
-                    except Exception:
-                        pass
-                    raise asyncio.CancelledError
-                if worker.done():
-                    stored = worker.result()
-                else:
-                    stored = result
                 logger.debug(
                     f"{LOG_PREFIX} 签到卡缓存写入完成: date={date_key} "
                     f"size={expected_size[0]}x{expected_size[1]}"

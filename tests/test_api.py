@@ -1,12 +1,14 @@
 """管理中心 HTTP 契约、备份隔离、宿主注册及发布资源。"""
 
+import asyncio
 from contextlib import closing
-from datetime import date
+from datetime import date, datetime
 from io import BytesIO
 import json
 import os
 from pathlib import Path
 import re
+import threading
 from unittest.mock import AsyncMock
 
 import pytest
@@ -21,10 +23,59 @@ from astrbot_plugin_get_px.checkin import CheckinStore
 from astrbot_plugin_get_px.checkin.commands import MAX_CHECKIN_BACKUP_BYTES, MAX_CHECKIN_BACKUP_FILES
 from astrbot_plugin_get_px.group_safety import CONFIG_KEY, IDS_KEY, TERMS_KEY
 from astrbot_plugin_get_px.main import PLUGIN_NAME, PLUGIN_VERSION
+from astrbot_plugin_get_px.plugin_api.api import PluginWebApi
 from astrbot_plugin_get_px.scripts.ci import check_plugin_lifecycle as lifecycle
 from astrbot_plugin_get_px.scripts.ci import check_plugin_quality_gate as gate
 
 ROOT = Path(__file__).resolve().parents[1]
+
+# 独立静态契约：不从注册表动态派生，用于冻结管理中心全部 22 条 HTTP 路由（10 GET + 12 POST）。
+EXPECTED_WEB_API_ROUTES = frozenset(
+    {
+        ("GET", "/overview"),
+        ("GET", "/checkin-groups"),
+        ("GET", "/checkin-ranking"),
+        ("GET", "/checkin-trend"),
+        ("GET", "/checkin-members"),
+        ("POST", "/checkin-members/update"),
+        ("GET", "/content-safety"),
+        ("POST", "/content-safety/global"),
+        ("POST", "/content-safety/groups/save"),
+        ("POST", "/content-safety/groups/remove"),
+        ("POST", "/content-safety/terms/add"),
+        ("POST", "/content-safety/terms/remove"),
+        ("GET", "/image-blacklist"),
+        ("POST", "/image-blacklist/add"),
+        ("POST", "/image-blacklist/remove"),
+        ("POST", "/image-blacklist/thumb-data-batch"),
+        ("GET", "/data-export"),
+        ("POST", "/checkin-import"),
+        ("GET", "/cache-storage"),
+        ("POST", "/cache-storage/clear"),
+        ("GET", "/settings"),
+        ("POST", "/settings/update"),
+    }
+)
+
+
+def test_web_api_route_contract_matches_expected_22_routes(plugin):
+    assert sum(1 for method, _ in EXPECTED_WEB_API_ROUTES if method == "GET") == 10
+    assert sum(1 for method, _ in EXPECTED_WEB_API_ROUTES if method == "POST") == 12
+    assert len(EXPECTED_WEB_API_ROUTES) == 22
+
+    recorded: list[tuple[str, str]] = []
+
+    def register(route, handler, methods, description):
+        assert route.startswith(f"/{PLUGIN_NAME}/")
+        relative = route.removeprefix(f"/{PLUGIN_NAME}")
+        for method in methods:
+            recorded.append((method, relative))
+
+    plugin.context.register_web_api = register
+    plugin.plugin_web_api.register()
+
+    assert len(recorded) == len(set(recorded)) == 22
+    assert frozenset(recorded) == EXPECTED_WEB_API_ROUTES
 
 
 @pytest.fixture
@@ -60,7 +111,10 @@ async def test_overview_ranking_trend_and_members(client, store):
     trend = await ok(client.get("/checkin-trend?group_id=B&days=7"))
     assert [row["count"] for row in trend["trend"]] == [0] * 6 + [2]
     assert (await client.get("/checkin-trend?group_id=B&days=8")).status_code == 400
+    assert (await client.get("/checkin-trend?group_id=C&days=7")).status_code == 400
+    assert (await client.get("/checkin-trend?days=7")).status_code == 400
     assert (await client.get("/checkin-ranking?group_id=C")).status_code == 400
+    assert (await client.get("/checkin-ranking")).status_code == 400
     members = await ok(client.get("/checkin-members?query=Alice1"))
     assert members["total"] == 1
     body = dict(user_id="1", coins=800, affection=66.6, total_days=20, streak_days=7)
@@ -73,20 +127,356 @@ async def test_overview_ranking_trend_and_members(client, store):
 
 
 @pytest.mark.asyncio
+async def test_checkin_groups_listing_ordering_and_errors(client, plugin, store):
+    assert (await ok(client.get("/checkin-groups")))["groups"] == []
+
+    store.date_key = "2026-06-23"
+    await store.checkin(user_id="1", username="U1", bot_name="neko", group_id="Z", group_name="旧群Z", platform="aiocqhttp")
+    await store.checkin(user_id="2", username="U2", bot_name="neko", group_id="A", group_name="旧群A", platform="aiocqhttp")
+    store.date_key = "2026-06-24"
+    await store.checkin(user_id="1", username="U1", bot_name="neko", group_id="B", group_name="今日群B", platform="aiocqhttp")
+    await store.checkin(user_id="2", username="U2", bot_name="neko", group_id="B", group_name="今日群B", platform="aiocqhttp")
+    await store.checkin(user_id="3", username="U3", bot_name="neko", group_id="C", group_name="今日群C", platform="qq_official")
+
+    payload = await ok(client.get("/checkin-groups"))
+    groups = payload["groups"]
+    assert [row["group_id"] for row in groups] == ["B", "C", "A", "Z"]
+    assert groups[0]["group_name"] == "今日群B"
+    assert groups[0]["platform"] == "aiocqhttp"
+    assert groups[0]["today_count"] == 2
+    assert groups[0]["month_count"] == 2
+    assert groups[0]["last_seen_at"] == "2026-06-24T12:00:00+08:00"
+    assert groups[1]["platform"] == "qq_official"
+    assert groups[2]["today_count"] == 0 and groups[2]["month_count"] == 1
+
+    store.list_checkin_groups = AsyncMock(side_effect=RuntimeError("db-secret"))
+    error_resp = await client.get("/checkin-groups")
+    error_body = await error_resp.get_json()
+    assert error_resp.status_code == 500 and error_body["success"] is False
+    assert "db-secret" not in error_body["error"]
+
+    plugin.checkin_store = None
+    uninit_resp = await client.get("/checkin-groups")
+    assert uninit_resp.status_code == 503 and (await uninit_resp.get_json())["success"] is False
+
+
+@pytest.mark.asyncio
+async def test_data_export_headers_no_secrets_and_import_roundtrip(client, plugin, store, image_index, tmp_path):
+    plugin.config["pixiv_source"]["pixiv_refresh_token"] = "SECRET_PIXIV_TOKEN_123"
+    plugin.config["runtime"]["network_proxy_url"] = "http://proxyuser:proxypass@127.0.0.1:10808"
+
+    await store.checkin(user_id="u1", username="Alice", bot_name="neko", group_id="G1")
+    await ok(client.post("/content-safety/global", json={TERMS_KEY: ["exported_term"], IDS_KEY: ["123"]}))
+    await ok(
+        client.post(
+            "/content-safety/groups/save",
+            json=dict(name="导出组", sessions=["bot:GroupMessage:9"], allow_r18=False, custom_terms=["local"]),
+        )
+    )
+    await image_index.add_blacklist_illust(
+        illust_id="123",
+        title="屏蔽作品",
+        author="画师",
+        source="manual",
+        reason="test",
+        added_by="web",
+    )
+    archive_dir = tmp_path / "safety_legacy_backups"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    archive_data = {"schema_version": 1, "kind": "legacy_safety_archive", "legacy": {"note": "kept"}}
+    (archive_dir / "legacy-deadbeef.json").write_text(json.dumps(archive_data), encoding="utf-8")
+
+    response = await client.get("/data-export")
+    assert response.status_code == 200
+    assert response.headers.get("Content-Type", "").startswith("application/json")
+    disposition = response.headers.get("Content-Disposition", "")
+    assert "attachment" in disposition and "get-px-data.json" in disposition
+
+    raw_bytes = await response.get_data()
+    raw_text = raw_bytes.decode("utf-8")
+    for secret in (
+        "SECRET_PIXIV_TOKEN_123",
+        "proxyuser",
+        "proxypass",
+        "pixiv_refresh_token",
+        "network_proxy_url",
+    ):
+        assert secret not in raw_text
+
+    package = json.loads(raw_text)
+    assert package["kind"] == "plugin_data_export"
+    assert package["schema_version"] == 1
+    assert package["plugin_name"] == PLUGIN_NAME
+    assert datetime.fromisoformat(package["exported_at"]).tzinfo is not None
+    assert package["checkin"]["users"]
+    assert package["safety"][TERMS_KEY] == ["exported_term"]
+    assert package["safety"][IDS_KEY] == ["123"]
+    assert len(package["safety"][CONFIG_KEY]) == 1
+    assert any(item["illust_id"] == "123" for item in package["blacklist_metadata"])
+    assert package["legacy_safety_archives"] == [archive_data]
+
+    await store.add_coins(user_id="other", amount=77)
+    imported = await ok(upload(client, raw_bytes))
+    assert imported["users"] == 1 and imported["records"] == 1
+    assert await store.find_profile("u1") is not None
+    assert await store.find_profile("other") is None
+
+    store.export_snapshot = AsyncMock(side_effect=RuntimeError("export-secret"))
+    err = await client.get("/data-export")
+    err_body = await err.get_json()
+    assert err.status_code == 500 and "export-secret" not in err_body["error"]
+
+    plugin.checkin_store = None
+    uninit = await client.get("/data-export")
+    assert uninit.status_code == 503 and (await uninit.get_json())["success"] is False
+
+
+@pytest.mark.asyncio
+async def test_settings_snapshot_formal_groups_conditions_and_hidden_keys(client, plugin):
+    plugin.config["pixiv_source"]["max_count"] = 9
+    plugin.config["runtime"]["rate_limit_seconds"] = 12
+    plugin.config["checkin_basic"]["card"] = {"checkin_card_quality_tier": "清晰"}
+    plugin.config["checkin_basic"]["checkin_affection_bonus_enabled"] = False
+    plugin.config["content_dedupe"]["group_content_safety_policies"] = [{"old": True}]
+    plugin.config["content_dedupe"]["private_content_safety_policies"] = [{"old": True}]
+    plugin.config["content_dedupe"]["group_content_safety_policies_migrated"] = True
+
+    payload = await ok(client.get("/settings"))
+    groups = payload["groups"]
+    assert [group["key"] for group in groups] == [
+        "pixiv_source",
+        "content_dedupe",
+        "checkin_basic",
+        "checkin_shop",
+        "runtime",
+    ]
+    by_group = {group["key"]: group for group in groups}
+    assert by_group["checkin_shop"]["condition"] == {"checkin_enabled": True}
+
+    fields = {
+        group["key"]: {field["key"]: field for field in group["fields"]}
+        for group in groups
+    }
+    assert fields["pixiv_source"]["max_count"]["type"] == "int"
+    assert fields["pixiv_source"]["max_count"]["value"] == 9
+    assert fields["pixiv_source"]["p_coin_cost"]["condition"] == {"checkin_enabled": True}
+    assert fields["runtime"]["rate_limit_seconds"]["value"] == 12
+    assert fields["checkin_basic"]["checkin_card_quality_tier"]["value"] == "清晰"
+    assert fields["checkin_basic"]["checkin_card_quality_tier"]["condition"] == {"checkin_enabled": True}
+    assert fields["checkin_basic"]["checkin_background_tag"]["condition"] == {
+        "checkin_enabled": True,
+        "checkin_background_mode": "pixiv_daily",
+    }
+    for key, view in (
+        ("global_safety_terms", "safety"),
+        ("keyword_match_mode", "safety"),
+        ("global_blacklisted_illust_ids", "safety"),
+        ("safety_groups", "policies"),
+    ):
+        assert fields["content_dedupe"][key]["delegated"] is True
+        assert fields["content_dedupe"][key]["view"] == view
+
+    all_field_keys = {field["key"] for group in groups for field in group["fields"]}
+    hidden_keys = {
+        "safety_rules_version",
+        "group_content_safety_policies",
+        "private_content_safety_policies",
+        "group_content_safety_policies_migrated",
+        "checkin_affection_bonus_enabled",
+        "affection",
+        "streak",
+        "card",
+        "greeting",
+        "group_id",
+    }
+    assert all_field_keys.isdisjoint(hidden_keys)
+
+    original_cfg_get = plugin._cfg_get
+    plugin._cfg_get = lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("cfg-secret"))
+    try:
+        err = await client.get("/settings")
+        err_body = await err.get_json()
+        assert err.status_code == 500 and "cfg-secret" not in err_body["error"]
+    finally:
+        plugin._cfg_get = original_cfg_get
+
+
+@pytest.mark.asyncio
+async def test_settings_update_validates_and_rolls_back_preserving_refs(client, plugin):
+    plugin.config["checkin_basic"]["card"] = {"checkin_card_quality_tier": "省流量"}
+    plugin.config["checkin_basic"]["greeting"] = {"checkin_hitokoto_categories": ["动画"]}
+
+    updated = await ok(
+        client.post(
+            "/settings/update",
+            json={
+                "groups": {
+                    "runtime": {"rate_limit_seconds": 9},
+                    "checkin_basic": {
+                        "checkin_card_quality_tier": "清晰",
+                        "checkin_hitokoto_categories": ["游戏"],
+                    },
+                }
+            },
+        )
+    )
+    assert updated["reload_required"] is True
+    assert updated["values"] == {
+        "runtime": {"rate_limit_seconds": 9},
+        "checkin_basic": {
+            "checkin_card_quality_tier": "清晰",
+            "checkin_hitokoto_categories": ["游戏"],
+        },
+    }
+    assert plugin.config["runtime"]["rate_limit_seconds"] == 9
+    assert plugin.config["checkin_basic"]["card"]["checkin_card_quality_tier"] == "清晰"
+    assert plugin.config["checkin_basic"]["greeting"]["checkin_hitokoto_categories"] == ["游戏"]
+    assert plugin.config.save_config.call_count == 1
+
+    invalid_bodies = [
+        [],
+        {},
+        {"groups": []},
+        {"groups": {}},
+        {"groups": {"unknown": {"x": 1}}},
+        {"groups": {"content_dedupe": {"safety_rules_version": 2}}},
+        {"groups": {"content_dedupe": {"global_safety_terms": ["x"]}}},
+        {"groups": {"runtime": {"no_such_field": 1}}},
+        {"groups": {"pixiv_source": {"max_count": "5"}}},
+        {"groups": {"pixiv_source": {"max_count": 99}}},
+        {"groups": {"pixiv_source": {"preferred_image_source": "Other"}}},
+        {"groups": {"pixiv_source": {"p_coin_cost": 3}}},
+        {"groups": {"checkin_basic": {"checkin_coin_min": 200, "checkin_coin_max": 100}}},
+        {"groups": {"runtime": {"network_proxy_url": "ftp://127.0.0.1:21"}}},
+    ]
+    for body in invalid_bodies:
+        resp = await client.post("/settings/update", json=body)
+        assert resp.status_code == 400 and (await resp.get_json())["success"] is False, body
+    bad_json = await client.post("/settings/update", data=b"{", headers={"Content-Type": "application/json"})
+    assert bad_json.status_code == 400
+
+    orig_runtime = plugin.config["runtime"]
+    orig_dedupe = plugin.config["content_dedupe"]
+    orig_safety_groups = orig_dedupe[CONFIG_KEY]
+    orig_basic = plugin.config["checkin_basic"]
+    orig_card = orig_basic["card"]
+    orig_greeting = orig_basic["greeting"]
+    orig_hitokoto = orig_greeting["checkin_hitokoto_categories"]
+
+    plugin.config.save_config.side_effect = OSError("disk full secret")
+    failed = await client.post(
+        "/settings/update",
+        json={
+            "groups": {
+                "runtime": {"rate_limit_seconds": 33},
+                "content_dedupe": {"filter_manga": False},
+                "checkin_basic": {
+                    "checkin_card_quality_tier": "极致",
+                    "checkin_hitokoto_categories": ["文学"],
+                },
+            }
+        },
+    )
+    failed_body = await failed.get_json()
+    assert failed.status_code == 500 and failed_body["success"] is False
+    assert "disk full secret" not in failed_body["error"]
+
+    assert plugin.config["runtime"] is orig_runtime
+    assert plugin.config["runtime"]["rate_limit_seconds"] == 9
+    assert plugin.config["content_dedupe"] is orig_dedupe
+    assert plugin.config["content_dedupe"]["filter_manga"] is True
+    assert plugin.config["content_dedupe"][CONFIG_KEY] is orig_safety_groups
+    assert plugin.config["checkin_basic"] is orig_basic
+    assert plugin.config["checkin_basic"]["card"] is orig_card
+    assert plugin.config["checkin_basic"]["card"]["checkin_card_quality_tier"] == "清晰"
+    assert plugin.config["checkin_basic"]["greeting"] is orig_greeting
+    assert plugin.config["checkin_basic"]["greeting"]["checkin_hitokoto_categories"] is orig_hitokoto
+    assert orig_hitokoto == ["游戏"]
+
+
+@pytest.mark.asyncio
 async def test_safety_edits_share_live_config_and_reject_duplicate_group(client, plugin):
     origin = "bot:GroupMessage:1"
     payload = dict(name="插画", sessions=[origin], allow_r18=True, custom_terms=["local"])
     saved = await ok(client.post("/content-safety/groups/save", json=payload))
     assert (await client.post("/content-safety/groups/save", json=payload)).status_code == 400
+    assert (await client.post("/content-safety/groups/save", json={**payload, "group_id": "missing"})).status_code == 404
     await ok(client.post("/content-safety/global", json={TERMS_KEY: ["global"], IDS_KEY: ["001"]}))
     current = await ok(client.get("/content-safety"))
     assert current[CONFIG_KEY] == [saved["group"]] and current[IDS_KEY] == ["1"]
     rule = await plugin.safety_service.resolve(origin)
     assert set(rule.custom_terms) == {"global", "local"} and not rule.general_only_enabled
+    assert (await client.post("/content-safety/groups/remove", json={"group_id": "missing"})).status_code == 404
     await ok(client.post("/content-safety/groups/remove", json={"group_id": saved["group"]["group_id"]}))
     assert (await plugin.safety_service.resolve(origin)).general_only_enabled
     overview = await ok(client.get("/overview"))
     assert overview["blacklist_count"] == overview["custom_term_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_content_safety_term_add_normalize_dedupe_errors_and_visibility(client, plugin):
+    added = await ok(client.post("/content-safety/terms/add", json={"term": "  ＡＢＣ  "}))
+    assert added[TERMS_KEY] == ["ＡＢＣ"]
+    deduped = await ok(client.post("/content-safety/terms/add", json={"term": "abc"}))
+    assert deduped[TERMS_KEY] == ["ＡＢＣ"]
+    more = await ok(client.post("/content-safety/terms/add", json={"term": "alpha"}))
+    assert more[TERMS_KEY] == ["ＡＢＣ", "alpha"]
+
+    assert (await ok(client.get("/content-safety")))[TERMS_KEY] == ["ＡＢＣ", "alpha"]
+    assert (await ok(client.get("/overview")))["custom_term_count"] == 2
+    assert set((await plugin.safety_service.resolve("bot:GroupMessage:1")).custom_terms) == {"ＡＢＣ", "alpha"}
+
+    for bad in ([], {}, {"term": "   "}, {"term": "a\nb"}, {"term": "x" * 65}, {"term": 123}):
+        resp = await client.post("/content-safety/terms/add", json=bad)
+        assert resp.status_code == 400 and (await resp.get_json())["success"] is False, bad
+
+    orig_terms = plugin.config["content_dedupe"][TERMS_KEY]
+    plugin.config.save_config.side_effect = OSError("save secret")
+    failed = await client.post("/content-safety/terms/add", json={"term": "beta"})
+    failed_body = await failed.get_json()
+    assert failed.status_code == 500 and "save secret" not in failed_body["error"]
+    assert plugin.config["content_dedupe"][TERMS_KEY] is orig_terms
+    assert orig_terms == ["ＡＢＣ", "alpha"]
+
+    plugin.safety_service = None
+    assert (await client.post("/content-safety/terms/add", json={"term": "gamma"})).status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_content_safety_term_remove_normalized_order_local_and_errors(client, plugin):
+    origin = "bot:GroupMessage:2"
+    await ok(
+        client.post(
+            "/content-safety/groups/save",
+            json=dict(name="局部组", sessions=[origin], allow_r18=False, custom_terms=["Alpha", "local_term"]),
+        )
+    )
+    await ok(client.post("/content-safety/global", json={TERMS_KEY: ["Alpha", "Beta", "Gamma"]}))
+
+    removed = await ok(client.post("/content-safety/terms/remove", json={"term": "  ａｌｐｈａ "}))
+    assert removed[TERMS_KEY] == ["Beta", "Gamma"]
+    missing = await ok(client.post("/content-safety/terms/remove", json={"term": "nonexistent"}))
+    assert missing[TERMS_KEY] == ["Beta", "Gamma"]
+
+    current = await ok(client.get("/content-safety"))
+    assert current[TERMS_KEY] == ["Beta", "Gamma"]
+    assert current[CONFIG_KEY][0]["custom_terms"] == ["Alpha", "local_term"]
+    assert set((await plugin.safety_service.resolve(origin)).custom_terms) == {"Beta", "Gamma", "Alpha", "local_term"}
+
+    for bad in ([], {}, {"term": "  "}, {"term": "x\t"}):
+        resp = await client.post("/content-safety/terms/remove", json=bad)
+        assert resp.status_code == 400 and (await resp.get_json())["success"] is False, bad
+
+    orig_terms = plugin.config["content_dedupe"][TERMS_KEY]
+    plugin.config.save_config.side_effect = OSError("remove secret")
+    failed = await client.post("/content-safety/terms/remove", json={"term": "Beta"})
+    failed_body = await failed.get_json()
+    assert failed.status_code == 500 and "remove secret" not in failed_body["error"]
+    assert plugin.config["content_dedupe"][TERMS_KEY] is orig_terms
+    assert orig_terms == ["Beta", "Gamma"]
+
+    plugin.safety_service = None
+    assert (await client.post("/content-safety/terms/remove", json={"term": "Beta"})).status_code == 503
 
 
 @pytest.mark.asyncio
@@ -102,8 +492,42 @@ async def test_blacklist_add_fetches_one_record_and_thumb_batches_cap_at_32(clie
     response = await ok(client.post("/image-blacklist/thumb-data-batch", json={"ids": ["", "1", *ids]}))
     assert response["thumbs"]["1"].startswith("data:image/")
     assert response["missing"] == ids[1:32]
+    assert len(response["thumbs"]) + len(response["missing"]) == 32
+    assert await ok(client.post("/image-blacklist/thumb-data-batch", json={"ids": "not-a-list"})) == {
+        "success": True,
+        "thumbs": {},
+        "missing": [],
+    }
+    assert (await client.post("/image-blacklist/thumb-data-batch", json=[])).status_code == 400
     await ok(client.post("/image-blacklist/remove", json={"illust_id": "1"}))
     assert (await ok(client.get("/image-blacklist")))["records"] == []
+
+
+@pytest.mark.asyncio
+async def test_blacklist_partial_success_and_error_branches(client, plugin, image_index):
+    for bad in ([], {"illust_id": "abc"}, {"illust_id": "9", "reason": "x" * 201}):
+        resp = await client.post("/image-blacklist/add", json=bad)
+        assert resp.status_code == 400 and (await resp.get_json())["success"] is False, bad
+
+    image_index.add_blacklist_illust = AsyncMock(side_effect=RuntimeError("meta-add-fail"))
+    added = await ok(client.post("/image-blacklist/add", json={"illust_id": "9"}))
+    assert added["record"] == {"illust_id": "9"} and added["warning"]
+    assert "9" in plugin.config["content_dedupe"][IDS_KEY]
+
+    image_index.remove_blacklist_illust = AsyncMock(side_effect=RuntimeError("meta-del-fail"))
+    removed = await ok(client.post("/image-blacklist/remove", json={"illust_id": "9"}))
+    assert removed["record"] == {"illust_id": "9"} and removed["warning"]
+    assert "9" not in plugin.config["content_dedupe"][IDS_KEY]
+
+    plugin.config.save_config.side_effect = OSError("rule-secret")
+    rule_err = await client.post("/image-blacklist/add", json={"illust_id": "11"})
+    rule_err_body = await rule_err.get_json()
+    assert rule_err.status_code == 500 and "rule-secret" not in rule_err_body["error"]
+    assert "11" not in plugin.config["content_dedupe"][IDS_KEY]
+
+    plugin.image_index = None
+    assert (await client.post("/image-blacklist/add", json={"illust_id": "11"})).status_code == 503
+    assert (await client.post("/image-blacklist/thumb-data-batch", json={"ids": ["1"]})).status_code == 503
 
 
 @pytest.mark.asyncio
@@ -117,6 +541,54 @@ async def test_restricted_thumbnail_never_downloads(client, plugin, illust_facto
 def upload(client, body):
     file = FileStorage(stream=BytesIO(body), filename="backup.json", name="file", content_type="application/json")
     return client.post("/checkin-import", files={"file": file})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", [False, True])
+async def test_cancelled_import_finishes_under_lock_before_next_checkin(
+    plugin, store, tmp_path, monkeypatch, invalid
+):
+    folder = tmp_path / "checkin_backups"
+    folder.mkdir()
+    for i in range(MAX_CHECKIN_BACKUP_FILES):
+        (folder / f"backup-{i}.json").write_bytes(b"original")
+    old = set(folder.iterdir())
+    snapshot = {} if invalid else await store.export_snapshot()
+    await store.add_coins(user_id="old", amount=42)
+    entered, resume = threading.Event(), threading.Event()
+    restore = store._import_snapshot_sync
+
+    def blocked(snapshot):
+        entered.set()
+        assert resume.wait(5)
+        return restore(snapshot)
+
+    monkeypatch.setattr(store, "_import_snapshot_sync", blocked)
+    task = asyncio.create_task(plugin.plugin_web_api._import_checkin_snapshot(snapshot))
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        checkin = asyncio.create_task(
+            store.checkin(user_id="next", username="next", bot_name="neko")
+        )
+        await asyncio.sleep(0)
+        assert store._lock.locked() and not task.done() and not checkin.done()
+    finally:
+        resume.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not (await checkin).duplicate
+    assert (await store.find_profile("next")).total_days == 1
+    if invalid:
+        assert set(folder.iterdir()) == old
+        assert (await store.find_profile("old")).coins == 42
+    else:
+        assert await store.find_profile("old") is None
+        assert len(list(folder.iterdir())) == MAX_CHECKIN_BACKUP_FILES
+        (rollback,) = set(folder.iterdir()) - old
+        assert json.loads(rollback.read_text(encoding="utf-8"))["users"][0]["coins"] == 42
 
 
 @pytest.mark.asyncio
@@ -140,7 +612,7 @@ async def test_import_restores_only_checkin_and_writes_rollback(client, plugin, 
     )
     await store.add_coins(user_id="old", amount=42)
     original = await store.export_snapshot()
-    write, restore = plugin._write_checkin_snapshot_file, store._import_snapshot_sync
+    write, restore = plugin.services.checkin_commands.write_snapshot_file, store._import_snapshot_sync
     stages = []
 
     def save_backup(*args, **kwargs):
@@ -151,7 +623,7 @@ async def test_import_restores_only_checkin_and_writes_rollback(client, plugin, 
         stages.append(("import", store._lock.locked()))
         return restore(snapshot)
 
-    plugin._write_checkin_snapshot_file = save_backup
+    plugin.services.checkin_commands.write_snapshot_file = save_backup
     store._import_snapshot_sync = overwrite
     data = json.dumps(package if version == 7 else snapshot).encode()
     if version == 6:
@@ -171,7 +643,10 @@ async def test_import_restores_only_checkin_and_writes_rollback(client, plugin, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("invalid", ["json", "oversize", "version", "duplicate"])
+@pytest.mark.parametrize(
+    "invalid",
+    ["json", "oversize", "version", "duplicate", "missing", "multiple", "extension", "export_version", "export_plugin"],
+)
 async def test_rejected_import_never_evicts_existing_backups(client, store, tmp_path, invalid):
     folder = tmp_path / "checkin_backups"
     folder.mkdir()
@@ -180,17 +655,35 @@ async def test_rejected_import_never_evicts_existing_backups(client, store, tmp_
     before = set(folder.iterdir())
     await store.checkin(user_id="kept", username="Alice", bot_name="neko")
     snapshot = await store.export_snapshot()
-    body = json.dumps(snapshot).encode()
-    if invalid == "json":
-        body = b"{"
-    elif invalid == "oversize":
-        assert MAX_CHECKIN_BACKUP_BYTES == 5 * 1024 * 1024
-        body = body.ljust(MAX_CHECKIN_BACKUP_BYTES + 1)
-    elif invalid == "version":
-        body = json.dumps({**snapshot, "schema_version": 5}).encode()
+    if invalid == "missing":
+        response = await client.post("/checkin-import")
+    elif invalid == "multiple":
+        f1 = FileStorage(stream=BytesIO(b"{}"), filename="a.json", name="file", content_type="application/json")
+        f2 = FileStorage(stream=BytesIO(b"{}"), filename="b.json", name="file", content_type="application/json")
+        response = await client.post("/checkin-import", files={"file1": f1, "file2": f2})
+    elif invalid == "extension":
+        f = FileStorage(stream=BytesIO(b"{}"), filename="backup.txt", name="file", content_type="text/plain")
+        response = await client.post("/checkin-import", files={"file": f})
     else:
-        body = json.dumps({**snapshot, "records": snapshot["records"] * 2}).encode()
-    response = await upload(client, body)
+        body = json.dumps(snapshot).encode()
+        if invalid == "json":
+            body = b"{"
+        elif invalid == "oversize":
+            assert MAX_CHECKIN_BACKUP_BYTES == 5 * 1024 * 1024
+            body = body.ljust(MAX_CHECKIN_BACKUP_BYTES + 1)
+        elif invalid == "version":
+            body = json.dumps({**snapshot, "schema_version": 5}).encode()
+        elif invalid == "duplicate":
+            body = json.dumps({**snapshot, "records": snapshot["records"] * 2}).encode()
+        elif invalid == "export_version":
+            body = json.dumps(
+                {"kind": "plugin_data_export", "schema_version": 2, "plugin_name": PLUGIN_NAME, "checkin": snapshot}
+            ).encode()
+        else:
+            body = json.dumps(
+                {"kind": "plugin_data_export", "schema_version": 1, "plugin_name": "other_plugin", "checkin": snapshot}
+            ).encode()
+        response = await upload(client, body)
     assert response.status_code == 400 and not (await response.get_json())["success"]
     assert set(folder.iterdir()) == before and all(p.read_bytes() == b"original" for p in before)
     assert (await store.export_snapshot())["records"] == snapshot["records"]
@@ -198,6 +691,10 @@ async def test_rejected_import_never_evicts_existing_backups(client, store, tmp_
 
 @pytest.mark.asyncio
 async def test_import_transaction_rolls_back_on_insert_failure(client, store, tmp_path):
+    folder = tmp_path / "checkin_backups"
+    folder.mkdir()
+    existing = folder / "existing-backup.json"
+    existing.write_bytes(b"keep-me")
     await store.add_coins(user_id="old", amount=99)
     source = CheckinStore(tmp_path / "source")
     await source.add_coins(user_id="new", amount=50)
@@ -208,7 +705,8 @@ async def test_import_transaction_rolls_back_on_insert_failure(client, store, tm
     assert response.status_code == 500 and "sensitive" not in (await response.get_json())["error"]
     assert (await store.find_profile("old")).coins == 99
     assert await store.find_profile("new") is None
-    assert list((tmp_path / "checkin_backups").glob("*.json"))
+    assert existing.read_bytes() == b"keep-me"
+    assert len(list(folder.glob("checkin-import-backup*.json"))) == 1
 
 
 @pytest.mark.asyncio
@@ -237,9 +735,19 @@ def test_unregister_only_owned_routes(plugin):
     foreign = ("/foreign", object(), ["GET"], "other")
     routes = context.registered_web_apis = [foreign]
     context.register_web_api = lambda *route: routes.append(route)
+    other_api = PluginWebApi(
+        plugin,
+        plugin_name=PLUGIN_NAME,
+        log_prefix="[GetPx]",
+        internal_error_message=plugin.plugin_web_api.internal_error_message,
+    )
     plugin.plugin_web_api.register()
-    assert len(routes) > 1
+    other_api.register()
+    assert len(routes) == 1 + 22 + 22
+    other_snapshot = list(routes[23:])
     plugin.plugin_web_api.unregister()
+    assert context.registered_web_apis == [foreign, *other_snapshot]
+    other_api.unregister()
     assert context.registered_web_apis == [foreign]
 
 

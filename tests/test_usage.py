@@ -12,9 +12,10 @@ from pixivpy_async import AppPixivAPI
 import pytest
 
 from astrbot_plugin_get_px.checkin.schema import upgrade_image_index_schema
-from astrbot_plugin_get_px.pixiv import usage
-from astrbot_plugin_get_px.pixiv.client import PixivClient
-from astrbot_plugin_get_px.pixiv.index import ImageIndexStore
+from astrbot_plugin_get_px.pixiv import PixivSearchService, usage
+from astrbot_plugin_get_px.pixiv.client import PixivClient, PixivPage
+from astrbot_plugin_get_px.pixiv.safety import SearchOptionsSnapshot
+from astrbot_plugin_get_px.pixiv.usage import ImageIndexStore
 from astrbot_plugin_get_px.pixiv.query import ArtworkQuery, QueryError
 
 pytestmark = pytest.mark.asyncio
@@ -225,7 +226,9 @@ async def legacy_index(tmp_path):
 
 async def test_v1_upgrade_preserves_history_pending_blacklist_and_legacy_offset(tmp_path):
     path = await legacy_index(tmp_path)
-    with closing(ImageIndexStore(tmp_path)) as index:
+    with closing(
+        ImageIndexStore(tmp_path, schema_upgrader=upgrade_image_index_schema)
+    ) as index:
         assert index._get_conn().execute("PRAGMA user_version").fetchone()[0] == 2
         assert await index.get_used_illust_ids("group:1") == {"1"}
         assert await index.get_used_illust_ids("group:1", feature="checkin") == {"2"}
@@ -240,7 +243,9 @@ async def test_v1_upgrade_preserves_history_pending_blacklist_and_legacy_offset(
         assert "page_params" not in {
             row[1] for row in backup.execute("PRAGMA table_info(source_page_cursor)")
         }
-    with closing(ImageIndexStore(path.parent)) as index:
+    with closing(
+        ImageIndexStore(path.parent, schema_upgrader=upgrade_image_index_schema)
+    ) as index:
         assert await index.get_page_cursor("group:1", "pixiv:recommended") == {
             "max_bookmark_id_for_recommend": 123
         }
@@ -314,3 +319,48 @@ async def test_recommended_real_sdk_continuation_and_endpoint_validation(index):
         assert error.value.code == "upstream_error" and sdk.req.await_count == 3
     finally:
         await client.close()
+
+
+async def test_standalone_search_service_cursor_isolation_and_fallback(
+    index, event_factory, illust_factory
+):
+    scope = "group:1"
+    await index.save_page_cursor(scope, "pixiv:search:cat", {"offset": 30}, feature="normal")
+    await index.save_page_cursor(scope, "pixiv:search:cat", {"offset": 60}, feature="checkin")
+    pixiv_client = SimpleNamespace(
+        api=object(),
+        query_page=AsyncMock(
+            side_effect=[
+                PixivPage([illust_factory(10)], {"offset": 60}),
+                PixivPage([]),
+                PixivPage([]),
+            ]
+        ),
+    )
+    lolicon_client = SimpleNamespace(
+        available=True,
+        search=AsyncMock(return_value=[illust_factory(20, _source="lolicon")]),
+    )
+    service = PixivSearchService(
+        client=pixiv_client,
+        lolicon_client=lolicon_client,
+        image_index=index,
+        search_options=lambda: SearchOptionsSnapshot(
+            preferred_source="Pixiv",
+            pixiv_token_configured=True,
+            pixiv_token_fingerprint="fp",
+        ),
+    )
+    event = event_factory(group="1")
+    items, count, key = await service.fetch_source_candidates(event, "cat", feature="normal")
+    assert [item["id"] for item in items] == ["10"] and count == 1 and key == "pixiv:search:cat"
+    assert pixiv_client.query_page.await_args.args[1] == {"offset": 30}
+    # Checkin cursor remained untouched.
+    assert await index.get_page_cursor(scope, "pixiv:search:cat", feature="checkin") == {"offset": 60}
+
+    # Empty Pixiv page resets normal cursor to home, retries offset=0, then falls back to Lolicon.
+    items, count, key = await service.fetch_source_candidates(event, "cat", feature="normal")
+    assert [item["id"] for item in items] == ["20"] and count == 1 and key == "lolicon:search:cat"
+    assert await index.get_page_cursor(scope, "pixiv:search:cat", feature="normal") is None
+    assert await index.get_page_cursor(scope, "pixiv:search:cat", feature="checkin") == {"offset": 60}
+    lolicon_client.search.assert_awaited_once()

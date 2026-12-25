@@ -5,12 +5,14 @@ import os
 import re
 import tempfile
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from collections.abc import Iterable
 from urllib.parse import urlsplit, urlunsplit
 
 import aiohttp
 from PIL import Image, UnidentifiedImageError
+from yarl import URL
 
 from astrbot.api import logger
 
@@ -20,6 +22,7 @@ LOG_PREFIX = "[GetPx]"
 MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
 MAX_PROXY_ORIGINS = 5
 MAX_DOWNLOAD_ATTEMPTS = 8
+MAX_REDIRECTS = 10
 # 与 Pages 最近 10 分钟的临时文件保护保持一致。
 DELIVERY_FILE_GRACE_SECONDS = 600
 _LOG_URL_PATTERN = re.compile(r"https?://\S+", re.IGNORECASE)
@@ -47,9 +50,13 @@ QUALITY_LOG_LABELS = {
     "square_medium": "方形缩略图",
 }
 
-PIXIV_HEADERS = {
+GENERIC_IMAGE_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+}
+
+PIXIV_HEADERS = {
+    **GENERIC_IMAGE_HEADERS,
     "Referer": "https://www.pixiv.net/",
 }
 
@@ -103,6 +110,23 @@ def _download_route_log_label(route: str, source: object) -> str:
     return "原始图片地址"
 
 
+def _normalized_origin(parsed) -> str:
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.hostname:
+        return ""
+    try:
+        port = parsed.port
+    except (ValueError, UnicodeError):
+        return ""
+    host = parsed.hostname.casefold()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    if (scheme, port) in {("http", 80), ("https", 443)}:
+        port = None
+    netloc = f"{host}:{port}" if port is not None else host
+    return urlunsplit((scheme, netloc, "", "", ""))
+
+
 def parse_proxy_origins(raw_origins: object) -> tuple[str, ...]:
     """Parse user-configured HTTP(S) origins, preserving the first occurrence."""
     if isinstance(raw_origins, str):
@@ -136,18 +160,13 @@ def parse_proxy_origins(raw_origins: object) -> tuple[str, ...]:
                 or any(char.isspace() for char in parsed.netloc)
             ):
                 raise ValueError("必须是仅含协议、主机和可选端口的 HTTP(S) origin")
-            port = parsed.port
+            origin = _normalized_origin(parsed)
         except (ValueError, UnicodeError):
             invalid_lines.append(index)
             continue
-
-        host = parsed.hostname.casefold()
-        if ":" in host and not host.startswith("["):
-            host = f"[{host}]"
-        if (parsed.scheme.lower(), port) in {("http", 80), ("https", 443)}:
-            port = None
-        netloc = f"{host}:{port}" if port is not None else host
-        origin = urlunsplit((parsed.scheme.lower(), netloc, "", "", ""))
+        if not origin:
+            invalid_lines.append(index)
+            continue
         dedupe_key = origin.casefold()
         if dedupe_key in seen:
             continue
@@ -266,12 +285,80 @@ class ImageDownloader:
         for path, delay in await asyncio.to_thread(remaining_files):
             self._schedule_cleanup(path, delay)
 
-    async def download(self, url: str, timeout: float, size_limit_bytes: int = 0) -> tuple[str, int]:
+    def _should_send_pixiv_referer(
+        self, url: str, *, include_proxy_origins: bool = False
+    ) -> bool:
+        try:
+            parsed = urlsplit(url)
+        except (ValueError, UnicodeError):
+            return False
+        if parsed.scheme.lower() not in {"http", "https"}:
+            return False
+        host = (parsed.hostname or "").casefold()
+        if host in ALLOWED_PIXIV_IMAGE_HOSTS:
+            return True
+        if include_proxy_origins and self.lolicon_image_proxy_origins:
+            origin = _normalized_origin(parsed).casefold()
+            return bool(
+                origin
+                and origin in {item.casefold() for item in self.lolicon_image_proxy_origins}
+            )
+        return False
+
+    @asynccontextmanager
+    async def _image_response(
+        self, url: str, timeout: float, *, allow_redirects: bool,
+        send_pixiv_referer: bool | None,
+    ):
+        """逐跳重算请求头，共用一次下载预算，上一响应关闭后才开始下一跳。"""
+        session = self._ensure_session()
+        deadline = time.monotonic() + timeout if timeout > 0 else None
+        for hop in range(MAX_REDIRECTS):
+            remaining = deadline - time.monotonic() if deadline is not None else None
+            if remaining is not None and remaining <= 0:
+                raise asyncio.TimeoutError
+            use_referer = send_pixiv_referer is not False and self._should_send_pixiv_referer(
+                url, include_proxy_origins=send_pixiv_referer is True
+            )
+            async with session.get(
+                url,
+                headers=PIXIV_HEADERS if use_referer else GENERIC_IMAGE_HEADERS,
+                timeout=aiohttp.ClientTimeout(total=remaining, ceil_threshold=float("inf")),
+                allow_redirects=False,
+            ) as response:
+                if not allow_redirects or response.status not in (301, 302, 303, 307, 308):
+                    yield response
+                    return
+                location = response.headers.get("Location") or response.headers.get("URI")
+                if not location:
+                    raise RuntimeError(f"HTTP {response.status}")
+                if hop + 1 >= MAX_REDIRECTS:
+                    raise RuntimeError("图片重定向次数过多")
+                try:
+                    target = URL(url).join(URL(location))
+                except ValueError as exc:
+                    raise RuntimeError("图片重定向地址无效") from exc
+                if (
+                    target.scheme not in ("http", "https")
+                    or not target.raw_host
+                    or target.user is not None
+                    or target.password is not None
+                ):
+                    raise RuntimeError("图片重定向地址无效")
+                url = str(target)
+
+    async def download(
+        self,
+        url: str,
+        timeout: float,
+        size_limit_bytes: int = 0,
+        *,
+        allow_redirects: bool = True,
+        send_pixiv_referer: bool | None = None,
+    ) -> tuple[str, int]:
         if self.temp_dir is None:
             raise RuntimeError("插件临时下载目录尚未初始化")
         self.temp_dir.mkdir(parents=True, exist_ok=True)
-        session = self._ensure_session()
-        client_timeout = aiohttp.ClientTimeout(total=timeout)
         suffix = ".jpg"
         lower_path = url.split("?")[0].lower()
         for ext in (".png", ".gif", ".webp", ".jpeg"):
@@ -282,10 +369,10 @@ class ImageDownloader:
         fd = -1
         path = ""
         try:
-            async with session.get(
-                url,
-                headers=PIXIV_HEADERS,
-                timeout=client_timeout,
+            async with self._image_response(
+                url, timeout,
+                allow_redirects=allow_redirects,
+                send_pixiv_referer=send_pixiv_referer,
             ) as resp:
                 if resp.status != 200:
                     raise RuntimeError(f"HTTP {resp.status}")
@@ -393,7 +480,10 @@ class ImageDownloader:
                 path = ""
                 try:
                     path, file_size = await self.download(
-                        url, timeout=timeout, size_limit_bytes=size_limit_bytes
+                        url,
+                        timeout=timeout,
+                        size_limit_bytes=size_limit_bytes,
+                        send_pixiv_referer=True if route == "proxy" else None,
                     )
                 except Exception as exc:
                     cleanup(path)

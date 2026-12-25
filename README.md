@@ -69,7 +69,7 @@ AstrBot 图片与签到插件，支持 Lolicon / Pixiv 搜图、模型取图、�
 ### 升级提醒
 
 > [!WARNING]
-> 升级前请先备份插件配置和数据目录。支持从已完成迁移的 **v3.8.0 及以上版本** 升级；更早版本须先按顺序经过 v3.0.0 / v3.8.0 完成迁移。新安装默认关闭全局签到开关（已有配置不受影响），代理默认直连。详见[升级基线](docs/configuration.md#升级基线)及[更新日志](CHANGELOG.md#v410-2026-12-22)。
+> 升级前请先备份插件配置和数据目录。支持从已完成迁移的 **v3.8.0 及以上版本** 升级；更早版本须先按顺序经过 v3.0.0 / v3.8.0 完成迁移。新安装默认关闭全局签到开关（已有配置不受影响），代理默认直连。详见[升级与数据迁移](docs/usage.md#升级与数据迁移)及[更新日志](CHANGELOG.md#v410-2026-12-22)。
 
 ## 图片获取
 
@@ -162,12 +162,13 @@ AstrBot 图片与签到插件，支持 Lolicon / Pixiv 搜图、模型取图、�
 | `auto_downgrade_original_mb` | 图片大小软上限，默认 `10` MiB；超限换作品，`0` 关闭 |
 | `forward_threshold` | 仅 aiocqhttp：`0` 始终合并，默认 `1` 表示超过 1 张合并 |
 | `checkin_card_quality_tier` | 签到卡和日历画质：省流量／清晰／极致，默认省流量 |
+| `checkin_avatar_enabled` | 默认显示头像。QQ 官方 Bot 仅读取事件提供的官方头像，获取失败时显示昵称占位，下次签到可重试头像 |
 | `lolicon_image_proxy_origins` | Lolicon 图片反代 origin，每行一个，最多 5 个 |
 | `onebot_use_framework_send` | 默认关闭；开启后 aiocqhttp 改走 AstrBot 原生发图 |
 | `network_proxy_url` | 插件出站代理，默认留空直连，支持 HTTP / SOCKS5 |
 | `network_proxy_mode` | 默认「全部走代理」；可选「Lolicon API 不走代理」 |
 
-完整字段、生效时机与升级说明见[配置与升级](docs/configuration.md)。
+完整字段、生效时机与升级说明见[使用与高级配置指南](docs/usage.md#高级配置与生效时机)。
 
 ### 内容安全
 
@@ -189,16 +190,14 @@ AstrBot 图片与签到插件，支持 Lolicon / Pixiv 搜图、模型取图、�
 
 ### Lolicon 图片下载失败，反代与出站代理怎么填？
 
-- **反代**：在 `lolicon_image_proxy_origins` 每行填写一个完整 origin（如 `https://i.pixiv.re`，不填路径），最多 5 个，保存后重载。详见[Lolicon 图片反代](docs/configuration.md#lolicon-图片反代)。
-- **出站代理**：在「运行参数」填写 `network_proxy_url`（如 `http://127.0.0.1:10808` 或 `socks5h://127.0.0.1:10808`），代理失败不自动回退直连；容器内 `127.0.0.1` 指向容器自身。详见[配置与升级](docs/configuration.md)。
+- **反代**：在 `lolicon_image_proxy_origins` 每行填写一个完整 origin（如 `https://i.pixiv.re`，不填路径），最多 5 个，保存后重载。详见[图源、反代与出站代理](docs/usage.md#图源反代与出站代理)。
+- **出站代理**：在「运行参数」填写 `network_proxy_url`（如 `http://127.0.0.1:10808` 或 `socks5h://127.0.0.1:10808`），代理失败不自动回退直连；容器内 `127.0.0.1` 指向容器自身。详见[图源、反代与出站代理](docs/usage.md#图源反代与出站代理)。
 
 ## 更多文档
 
 | 文档 | 内容 |
 | --- | --- |
-| [使用指南](docs/usage.md) | 全部取图／签到／商店指令、模型工具与管理中心 |
-| [配置与升级](docs/configuration.md) | 五个配置分组、生效时机与 v3.8.0+ 升级基线 |
-| [架构与维护](docs/architecture.md) | 模块分工、安全／去重／送达不变量、T2I 契约与本地验证 |
+| [使用与高级配置指南](docs/usage.md) | 全部指令、模型工具、管理中心、高级配置、生效时机与升级迁移 |
 | [取图工具 Skill](skills/get-px-image/SKILL.md) | 取图、公开查询、引用反查与同作者联动规则 |
 | [签到工具 Skill](skills/get-px-checkin/SKILL.md) | 签到状态、群排行、商店目录、每日签到与日历规则 |
 | [更新日志](CHANGELOG.md#v410-2026-12-22) | 各版本变化 |

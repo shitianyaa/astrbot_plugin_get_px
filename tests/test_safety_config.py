@@ -20,6 +20,7 @@ from astrbot_plugin_get_px.group_safety import (
     VERSION_KEY,
     SessionSafetyService,
 )
+from astrbot_plugin_get_px.pixiv.safety import filter_blacklisted_illusts
 from astrbot_plugin_get_px.pixiv.safety import ContentSafetyPolicy, matched_illustration_term
 from astrbot_plugin_get_px.plugin_api.settings import (
     load_schema,
@@ -93,7 +94,7 @@ async def test_rating_tag_and_blacklist_filter_all_pages(plugin, illust_factory,
         illust_factory("8:0", pid="8"),
         illust_factory("8:1"),
     ]
-    safe = await plugin._filter_blacklisted_illusts(works, policy)
+    safe = filter_blacklisted_illusts(works, policy)
     assert [item["id"] for item in safe] == ids
 
 
@@ -101,7 +102,7 @@ async def test_rating_tag_and_blacklist_filter_all_pages(plugin, illust_factory,
 async def test_policy_resolution_fails_closed(plugin, event_factory):
     plugin.safety_service.resolve = AsyncMock(side_effect=OSError("unavailable"))
     with pytest.raises(RuntimeError, match="内容安全服务暂不可用"):
-        await plugin._content_safety_policy(event_factory())
+        await plugin.safety_policy(event_factory())
 
 
 @pytest.mark.asyncio
@@ -327,7 +328,10 @@ async def test_schema3_converges_only_after_archive_and_config_save(
     plugin.config["content_dedupe"][VERSION_KEY] = 0
     monkeypatch.setattr("astrbot_plugin_get_px.main.StarTools.get_data_dir", lambda name: tmp_path)
     plugin._init_client = Mock()
+    plugin.client.close = AsyncMock()
     plugin.image_index.close()
+    plugin.downloader.close = AsyncMock()
+    plugin.context.registered_web_apis = []
     plugin.downloader.resume_cleanup = AsyncMock()
     plugin._refresh_holiday_calendar = AsyncMock()
     try:
@@ -335,12 +339,12 @@ async def test_schema3_converges_only_after_archive_and_config_save(
             plugin.config.save_config.side_effect = OSError("save")
             with pytest.raises(OSError, match="save"):
                 await plugin.initialize()
+            assert plugin.image_index is None and plugin.checkin_store is None
         else:
             await plugin.initialize()
             await plugin._holiday_refresh_task
-            await plugin.image_tools.close()
     finally:
-        plugin.image_index.close()
+        await plugin.terminate()
     with closing(store._connect()) as conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == (3 if fail else CHECKIN_DB_SCHEMA_VERSION)
         assert conn.execute("SELECT group_id FROM group_content_safety").fetchone()[0] == "group-a"

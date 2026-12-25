@@ -11,8 +11,9 @@ import pytest
 from astrbot_plugin_get_px.checkin import BOOST_PRODUCTS, CheckinStore
 from astrbot_plugin_get_px.checkin.application import CheckinOutcome
 from astrbot_plugin_get_px.checkin.rules import CheckinRewardSettings, calculate_checkin_reward
-from astrbot_plugin_get_px.checkin.themes import CHECKIN_THEMES
+from astrbot_plugin_get_px.checkin.models import CHECKIN_THEMES
 from astrbot_plugin_get_px.pixiv.delivery import DeliveryStatus
+from astrbot_plugin_get_px.pixiv.safety import event_scope
 
 pytestmark = pytest.mark.asyncio
 
@@ -43,7 +44,7 @@ async def test_duplicate_skips_reward_recalculation(store, monkeypatch):
     first = await sign(store, reward_settings=settings)
     assert first.record.coins_reward == 88
     draw = Mock(side_effect=AssertionError("重复签到不应抽取奖励"))
-    monkeypatch.setattr("astrbot_plugin_get_px.checkin.record_store._daily_base_reward", draw)
+    monkeypatch.setattr("astrbot_plugin_get_px.checkin.records._daily_base_reward", draw)
     repeat = await sign(store, reward_settings=object())
     assert repeat.duplicate and repeat.record == first.record
     assert repeat.profile == first.profile
@@ -102,7 +103,7 @@ async def test_grouped_settings_cap_streak_and_persist_milestone(plugin, event_f
     rewards = []
     for day in range(21, 25):
         store.date_key = f"2026-06-{day}"
-        result = await plugin._settle_checkin(event_factory(), "10001", "neko")
+        result = await plugin.services.checkin_service.settle_checkin(event_factory(), "10001", "neko")
         rewards.append(result.record.coins_reward)
     assert rewards == [80, 87, 87, 90]
     assert "连续 4 天" in result.record.note
@@ -232,9 +233,9 @@ async def test_queries_use_read_only_database(plugin, event_factory, store, monk
 
     monkeypatch.setattr(store, "_connect", read_only)
     event = event_factory()
-    status = await plugin._get_checkin_status_payload(event)
-    rank = await plugin._get_checkin_ranking_payload(event)
-    shop = await plugin._get_shop_catalog_payload(event)
+    status = await plugin.services.checkin_queries.get_status_payload(event)
+    rank = await plugin.services.checkin_queries.get_ranking_payload(event)
+    shop = await plugin.services.checkin_queries.get_shop_catalog_payload(event)
     assert status["profile_exists"] is existing
     assert rank["self_rank"] == (1 if existing else None)
     assert all("user_id" not in entry for entry in rank["entries"])
@@ -264,23 +265,24 @@ async def test_full_flow_is_serialized_through_delivery(plugin, event_factory, d
         await resume.wait()
         return delivery
 
-    plugin._prepare_checkin_record_content = AsyncMock(side_effect=lambda event, r, **kw: r)
-    plugin._prepare_daily_card = prepare
-    plugin._deliver_daily_card = AsyncMock(side_effect=deliver)
-    plugin._settle_checkin = AsyncMock(wraps=plugin._settle_checkin)
-    first = asyncio.create_task(plugin._run_checkin(event_factory()))
+    checkin_service = plugin.services.checkin_service
+    checkin_service.prepare_record_content = AsyncMock(side_effect=lambda event, r, **kw: r)
+    checkin_service.prepare_daily_card = prepare
+    checkin_service.deliver_daily_card = AsyncMock(side_effect=deliver)
+    checkin_service.settle_checkin = AsyncMock(wraps=checkin_service.settle_checkin)
+    first = asyncio.create_task(checkin_service.run_checkin(event_factory()))
     await asyncio.wait_for(entered.wait(), timeout=3)
-    second = asyncio.create_task(plugin._run_checkin(event_factory(group="200")))
+    second = asyncio.create_task(checkin_service.run_checkin(event_factory(group="200")))
     await asyncio.sleep(0)
     try:
-        assert plugin._settle_checkin.await_count == 1
+        assert checkin_service.settle_checkin.await_count == 1
     finally:
         resume.set()
     for result in await asyncio.gather(first, second):
         assert isinstance(result, CheckinOutcome)
         assert result.status == expected and result.delivery_status is delivery
         assert result.profile.total_days == 1
-    assert plugin._settle_checkin.await_count == 2
+    assert checkin_service.settle_checkin.await_count == 2
 
 
 async def test_paid_refresh_is_atomic_with_daily_record(store):
@@ -332,12 +334,169 @@ async def test_greeting_can_upgrade_local_once_but_cannot_replace_remote(store, 
 async def test_structured_error_and_text_fallback_preserve_award(plugin, event_factory, store):
     event = event_factory()
     plugin.checkin_cache = None
-    plugin._prepare_checkin_record_content = AsyncMock(side_effect=lambda event, r, **kw: r)
-    outcome = await plugin._run_checkin(event)
+    plugin.services.checkin_service.prepare_record_content = AsyncMock(side_effect=lambda event, r, **kw: r)
+    outcome = await plugin.services.checkin_service.run_checkin(event)
     assert outcome.status == "completed_with_notice" and outcome.message
     assert outcome.delivery_status is None
     assert outcome.profile == await store.find_profile("10001")
     plugin.checkin_store = None
-    error = await plugin._run_checkin(event)
+    error = await plugin.services.checkin_service.run_checkin(event)
     assert error.status == "error" and error.profile is None
     event.send.assert_not_called()
+
+
+async def test_refresh_encoding_failure_releases_real_claim_without_charge(
+    plugin, store, image_index, event_factory, monkeypatch
+):
+    await sign(store)
+    await store.add_coins(user_id="10001", amount=300)
+    before = await store.get_profile("10001")
+    event = event_factory()
+    claims = []
+
+    def fail_encoding(path):
+        claims.extend(tuple(row) for row in image_index._get_conn().execute(
+            "SELECT feature, source_key FROM image_usage"
+        ))
+        return ""
+
+    monkeypatch.setattr("astrbot_plugin_get_px.checkin.shop._file_to_data_url", fail_encoding)
+    message = await plugin.services.checkin_shop.run_refresh_background_locked(event, "10001")
+    assert message == "新背景无法处理，本次不扣金币，请稍后重试"
+    assert len(claims) == 1 and claims[0][0] == "checkin_pending"
+    assert claims[0][1].startswith("checkin:inflight:")
+    assert not image_index._get_conn().execute("SELECT 1 FROM image_usage").fetchall()
+    assert await store.get_profile("10001") == before
+    event.send.assert_not_awaited()
+
+
+async def test_calendar_outcome_and_direct_services(store, image_index, event_factory, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    from astrbot_plugin_get_px.checkin.application import CheckinService
+    from astrbot_plugin_get_px.checkin.cache import CheckinCardCache
+    from astrbot_plugin_get_px.checkin.calendar import CalendarOutcome
+    from astrbot_plugin_get_px.checkin.models import CardBackground
+    from astrbot_plugin_get_px.checkin.commands import CheckinCommandService
+    from astrbot_plugin_get_px.checkin.application import CheckinQueryService
+    from astrbot_plugin_get_px.checkin.rules import CheckinRewardSettings
+    from astrbot_plugin_get_px.checkin.shop import CheckinShopService
+    from astrbot_plugin_get_px.pixiv.safety import ContentSafetyPolicy
+
+    monkeypatch.setattr("astrbot_plugin_get_px.checkin.store.CheckinStore.today_key", store.today_key)
+    enabled = True
+
+    async def check_enabled(_event):
+        return (enabled, "" if enabled else "签到功能已关闭")
+
+    async def policy(_event=None):
+        return ContentSafetyPolicy(
+            general_only_enabled=True,
+            match_mode="严格",
+            custom_terms=(),
+            blacklisted_illust_ids=(),
+        )
+
+    async def render_jpeg(*_a, **_kw):
+        path = tmp_path / "cal.jpg"
+        Image.new("RGB", (1600, 900), "navy").save(path)
+        return str(path)
+
+    cfg = {
+        "checkin_enabled": True,
+        "checkin_bot_name": "neko",
+        "checkin_greeting_mode": "local",
+        "checkin_background_refresh_cost": 100,
+        "checkin_theme_cost": 1500,
+        "checkin_background_mode": "pixiv_daily",
+        "checkin_card_quality_tier": "省流量",
+        "checkin_avatar_enabled": False,
+    }
+    host = SimpleNamespace(
+        services=SimpleNamespace(
+            checkin_store=store,
+            checkin_cache=CheckinCardCache(tmp_path / "cache"),
+            image_index=image_index,
+            holiday_calendar=None,
+            checkin_greeting=None,
+            html_render=AsyncMock(side_effect=render_jpeg),
+            downloader=SimpleNamespace(download=AsyncMock(), download_for_send=AsyncMock()),
+            recent_artworks=None,
+        ),
+        data_dir=tmp_path,
+        _cfg_bool=lambda k, d: bool(cfg.get(k, d)),
+        _cfg_str=lambda k, d: str(cfg.get(k, d)),
+        _cfg_int=lambda k, d, lo, hi: max(lo, min(hi, int(cfg.get(k, d)))),
+        _cfg_float=lambda k, d, lo, hi: max(lo, min(hi, float(cfg.get(k, d)))),
+        _cfg_get=lambda k, d=None: cfg.get(k, d),
+        reward_settings=lambda: CheckinRewardSettings(),
+        checkin_enabled_for=check_enabled,
+        safety_policy=policy,
+    )
+
+    checkin_service = CheckinService(host)
+    query_service = CheckinQueryService(host)
+    shop_service = CheckinShopService(host, query_service=query_service, checkin_service=checkin_service)
+    cmd_service = CheckinCommandService(host, query_service=query_service, checkin_service=checkin_service)
+    cmd_service.renderer.prepare_calendar_background = AsyncMock(return_value=CardBackground(mode="fallback"))
+
+    # Direct CheckinService invocation without a Star plugin (text fallback since no background fetch mock).
+    event = event_factory()
+    checkin_service.renderer.prepare_background = AsyncMock(return_value=CardBackground(mode="fallback"))
+    checkin_service.renderer.render_card_with_fallback = AsyncMock(side_effect=RuntimeError("skip-render"))
+    outcome = await checkin_service.run_checkin(event)
+    assert outcome.status == "completed_with_notice" and outcome.profile.total_days == 1
+
+    # Direct CheckinShopService invocation without a Star plugin.
+    assert "签到商店" in shop_service.build_shop_text()
+    assert "金币不足" in await shop_service.buy_boost(event, "1")
+    await store.add_coins(user_id="10001", amount=200)
+    assert "成功" in await shop_service.buy_boost(event, "1")
+
+    # Shop refresh failure must not release another owner's checkin_pending claim.
+    await store.add_coins(user_id="10001", amount=100)
+    scope = event_scope(event)
+    assert await image_index.claim_usage(
+        scope=scope, illust_id="777", feature="checkin_pending", user_id="other", owner="other-owner"
+    )
+    shop_service.renderer.prepare_background = AsyncMock(
+        return_value=CardBackground(
+            mode="pixiv_daily",
+            source="pixiv:recommended",
+            illust_id="777",
+            image_path="",
+        )
+    )
+    release = AsyncMock(wraps=shop_service.renderer.release_background_claim)
+    monkeypatch.setattr(shop_service.renderer, "release_background_claim", release)
+    message = await shop_service.run_refresh_background_locked(event, "10001")
+    assert message == "新背景无法处理，本次不扣金币，请稍后重试"
+    shop_service.renderer.prepare_background.assert_awaited_once()
+    owner = shop_service.renderer.prepare_background.await_args.kwargs["owner"]
+    assert owner and owner != "other-owner"
+    release.assert_awaited_once_with(
+        event, shop_service.renderer.prepare_background.return_value, owner=owner
+    )
+    assert [tuple(row) for row in image_index._get_conn().execute(
+        "SELECT feature, source_key FROM image_usage WHERE illust_id='777'"
+    )] == [("checkin_pending", "checkin:inflight:other-owner")]
+    assert await image_index.get_used_illust_ids(scope, feature="checkin") == {"777"}
+
+    # Structured CalendarOutcome: ok (miss then hit), invalid_request, disabled, unavailable.
+    first = await cmd_service.build_and_send_calendar(event, "2026-06")
+    assert isinstance(first, CalendarOutcome)
+    assert first.status == "ok" and first.month == "2026-06" and not first.cache_hit
+    assert first.record_count == 1 and first.background_mode == "fallback"
+    second = await cmd_service.build_and_send_calendar(event, "2026-06")
+    assert second.status == "ok" and second.cache_hit is True
+    bad = await cmd_service.build_and_send_calendar(event, "2026-13")
+    assert bad.status == "invalid_request"
+    enabled = False
+    disabled = await cmd_service.build_and_send_calendar(event, "2026-06")
+    assert disabled.status == "disabled"
+    enabled = True
+    host.services = SimpleNamespace(**{**host.services.__dict__, "checkin_store": None})
+    unavailable = await cmd_service.build_and_send_calendar(event, "2026-06")
+    assert unavailable.status == "unavailable"

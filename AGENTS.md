@@ -5,13 +5,11 @@
 
 ## 目录与文档
 
-- `main.py` 只负责生命周期、指令注册、配置读取和装配。业务逻辑留在领域模块。
-- `pixiv/` 负责选图、下载、去重、发送与结算，`group_safety.py` 管理安全策略和特别分组。
-- `checkin/` 负责签到、商店、存储和渲染，`templates/` 存放模板资源。
-- `tools/` 协调模型任务，`skills/` 提供使用说明。`plugin_api/` 和 `pages/pluginCenter/` 为管理中心后端和前端。
-- [使用指南](docs/usage.md) 涵盖指令、工具与管理中心。
-- [配置与升级](docs/configuration.md) 说明字段、生效时机和迁移边界。
-- [架构与维护](docs/architecture.md) 说明业务约束、渲染契约和验证方法。
+- `main.py` 只负责生命周期、指令注册、配置读取和显式服务装配（零 Mixin）；`async_utils.py` 封装取消安全的线程等待。业务逻辑留在领域模块。
+- `pixiv/` 负责查询、选图、下载、去重、发送与结算（13 模块），`group_safety.py` 管理安全策略和特别分组。
+- `checkin/` 负责签到、商店、存储、背景、卡片与月历（18 模块），`templates/` 存放模板资源。
+- `tools/` 协调模型任务（3 模块），`skills/` 提供使用说明。`plugin_api/`（3 模块）和 `pages/pluginCenter/` 为管理中心后端和前端。
+- [使用与高级配置指南](docs/usage.md) 涵盖指令、工具、管理中心、高级配置与升级迁移。
 
 ## 硬约束
 
