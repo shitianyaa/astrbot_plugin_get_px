@@ -700,6 +700,11 @@ def test_avatar_source_keeps_aiocqhttp_and_skips_other_platforms(plugin, event_f
     other.get_platform_name = lambda: "telegram"
     other.set_extra("sender_avatar", "https://thirdqq.qlogo.cn/a.jpg")
     assert plugin.services.checkin_renderer.avatar_url(other) == ""
+    webhook = event_factory(user="123456789012345")
+    webhook.get_platform_name = lambda: "qq_official_webhook"
+    assert plugin.services.checkin_renderer.avatar_url(webhook) == ""
+    webhook.set_extra("sender_avatar", "https://thirdqq.qlogo.cn/qqapp/1/2/100")
+    assert plugin.services.checkin_renderer.avatar_url(webhook) == "https://thirdqq.qlogo.cn/qqapp/1/2/100"
 
 
 @pytest.mark.asyncio

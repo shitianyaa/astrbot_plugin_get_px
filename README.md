@@ -6,7 +6,7 @@
 
 AstrBot 图片与签到插件，支持 Lolicon / Pixiv 搜图、模型取图、每日签到和金币商店。
 
-![版本 4.1.0](https://img.shields.io/badge/version-4.1.0-blue?style=flat-square)
+![版本 4.2.0](https://img.shields.io/badge/version-4.2.0-blue?style=flat-square)
 ![许可证 MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)
 [![AstrBot ≥ 4.16](https://img.shields.io/badge/AstrBot-%3E%3D4.16-orange?style=flat-square)](#运行环境)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue?style=flat-square)](#运行环境)
@@ -34,7 +34,7 @@ AstrBot 图片与签到插件，支持 Lolicon / Pixiv 搜图、模型取图、�
 
 ### 运行环境
 
-需要 **AstrBot 4.16 及以上版本** 和 **Python 3.10 及以上版本**，通过 `aiocqhttp` 适配器连接 OneBot v11 协议端。
+需要 **AstrBot 4.16 及以上版本** 和 **Python 3.10 及以上版本**，支持通过 `aiocqhttp`（OneBot v11）或 `qq_official` / `qq_official_webhook`（QQ 官方 Bot）接入。
 
 > [!TIP]
 > 使用 NapCat 时，推荐 **4.18.42 或更高版本**。有用户反馈，搭配 NapCat 4.18.38 时 `/p` 发图出现 `sendMsg` 超时（`retcode=1200`），升级 NapCat 至 4.18.42 后恢复正常。详见 [#36](https://github.com/shitianyaa/astrbot_plugin_get_px/issues/36)。
@@ -54,7 +54,7 @@ AstrBot 图片与签到插件，支持 Lolicon / Pixiv 搜图、模型取图、�
 /签到帮助
 ```
 
-主要支持 QQ OneBot / aiocqhttp，其他平台需自行测试兼容性。签到卡和日历依赖 AstrBot T2I 渲染服务，公共服务不稳定时建议[自行部署 T2I](https://docs.astrbot.app/others/self-host-t2i.html)。
+支持 QQ OneBot（`aiocqhttp`）与 QQ 官方 Bot（`qq_official` / `qq_official_webhook`），其他平台需自行测试兼容性。QQ 官方 Bot 不支持合并转发与自动读取 QQ 公开生日（需用 `/签到生日 设置` 手动录入），且图片发送受腾讯官方内容审核限制；签到卡头像需 AstrBot 在事件中提供 `sender_avatar`。签到卡和日历依赖 AstrBot T2I 渲染服务，公共服务不稳定时建议[自行部署 T2I](https://docs.astrbot.app/others/self-host-t2i.html)。
 
 全部指令见[使用指南](docs/usage.md)。文档使用默认前缀 `/`，可替换为 AstrBot 配置的其他唤醒前缀。
 
@@ -69,7 +69,7 @@ AstrBot 图片与签到插件，支持 Lolicon / Pixiv 搜图、模型取图、�
 ### 升级提醒
 
 > [!WARNING]
-> 升级前请先备份插件配置和数据目录。支持从已完成迁移的 **v3.8.0 及以上版本** 升级；更早版本须先按顺序经过 v3.0.0 / v3.8.0 完成迁移。新安装默认关闭全局签到开关（已有配置不受影响），代理默认直连。详见[升级与数据迁移](docs/usage.md#升级与数据迁移)及[更新日志](CHANGELOG.md#v410-2026-12-22)。
+> 升级前请先备份插件配置和数据目录。支持从已完成迁移的 **v3.8.0 及以上版本** 升级；更早版本须先按顺序经过 v3.0.0 / v3.8.0 完成迁移。新安装默认关闭全局签到开关（已有配置不受影响），代理默认直连。详见[升级与数据迁移](docs/usage.md#升级与数据迁移)及[更新日志](CHANGELOG.md#v420-2026-12-25)。
 
 ## 图片获取
 
@@ -202,7 +202,7 @@ AstrBot 图片与签到插件，支持 Lolicon / Pixiv 搜图、模型取图、�
 | [使用与高级配置指南](docs/usage.md) | 全部指令、模型工具、管理中心、高级配置、生效时机与升级迁移 |
 | [取图工具 Skill](skills/get-px-image/SKILL.md) | 取图、公开查询、引用反查与同作者联动规则 |
 | [签到工具 Skill](skills/get-px-checkin/SKILL.md) | 签到状态、群排行、商店目录、每日签到与日历规则 |
-| [更新日志](CHANGELOG.md#v410-2026-12-22) | 各版本变化 |
+| [更新日志](CHANGELOG.md#v420-2026-12-25) | 各版本变化 |
 
 ### 依赖
 

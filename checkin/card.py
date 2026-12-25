@@ -616,7 +616,7 @@ class CheckinRenderer:
             if user_id and user_id.isdigit():
                 return f"https://q1.qlogo.cn/g?b=qq&nk={user_id}&s=640"
             return ""
-        if platform == "qq_official":
+        if platform in {"qq_official", "qq_official_webhook"}:
             get_extra = getattr(event, "get_extra", None)
             if not callable(get_extra):
                 return ""
@@ -625,7 +625,7 @@ class CheckinRenderer:
             except Exception as exc:
                 logger.debug(
                     f"{LOG_PREFIX} 签到头像来源读取失败: "
-                    f"platform=qq_official error_type={type(exc).__name__}"
+                    f"platform={platform} error_type={type(exc).__name__}"
                 )
                 return ""
             if not isinstance(value, str):
@@ -634,7 +634,7 @@ class CheckinRenderer:
             if value and not validated:
                 logger.debug(
                     f"{LOG_PREFIX} 签到头像地址未通过校验，使用昵称占位: "
-                    "platform=qq_official"
+                    f"platform={platform}"
                 )
             return validated
         return ""

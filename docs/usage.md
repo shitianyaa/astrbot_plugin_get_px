@@ -167,7 +167,7 @@
 ### 签到奖励、头像与问候细节
 
 - **奖励计算**：基础金币在 `checkin_coin_min`～`checkin_coin_max`（默认 50～100）间取值；好感度加成 `checkin_affection_bonus_step_percent`（默认每级 5%，0 关闭）按签到前等级对「基础 + 连签金币」向下取整计算；连签每 `checkin_streak_step_days`（默认 7 天）增加 10 金币与 0.1 好感度（封顶 50 金币 / 0.5 好感度）；商店加持只翻倍最终好感度。
-- **头像（`checkin_avatar_enabled`）**：默认开启。`aiocqhttp` 按数字 QQ 号拉取头像；`qq_official` 仅读取事件提供的 `sender_avatar`（仅限腾讯官方 HTTPS 头像主机，禁止重定向）。头像缺失或获取失败时显示昵称占位且不占用正常头像缓存键，后续签到可自动重试头像。
+- **头像（`checkin_avatar_enabled`）**：默认开启。`aiocqhttp` 按数字 QQ 号拉取头像；`qq_official` / `qq_official_webhook` 仅读取事件提供的 `sender_avatar`（仅限腾讯官方 HTTPS 头像主机，禁止重定向）。头像缺失或获取失败时显示昵称占位且不占用正常头像缓存键，后续签到可自动重试头像。
 - **背景与问候**：在线模式 `checkin_background_tag` 支持逗号、顿号、分号或换行分隔多个标签，随机逐个尝试，全部落空再取无标签候选；`custom` 模式填写本机可读 JPG/PNG/WebP 路径（推荐 3∶4 竖图）。问候 `checkin_greeting_mode` 可选 `local`、`hitokoto`（默认，超时 5 秒）或 `ai`（默认超时 8 秒，留空 Provider 时使用当前会话文本模型，远程失败自动回退本地文案；开启 AI 问候前请确认允许向所选模型发送昵称、日期、签到统计、称号与成就）。
 
 ## 升级与数据迁移
