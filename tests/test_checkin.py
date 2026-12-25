@@ -4,14 +4,16 @@ import asyncio
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from PIL import Image
 
 from astrbot_plugin_get_px.checkin import BOOST_PRODUCTS, CheckinStore
-from astrbot_plugin_get_px.checkin.application import CheckinOutcome
 from astrbot_plugin_get_px.checkin.rules import CheckinRewardSettings, calculate_checkin_reward
 from astrbot_plugin_get_px.checkin.models import CHECKIN_THEMES
+from astrbot_plugin_get_px.pixiv.client import PixivPage
 from astrbot_plugin_get_px.pixiv.delivery import DeliveryStatus
 from astrbot_plugin_get_px.pixiv.safety import event_scope
 
@@ -244,45 +246,43 @@ async def test_queries_use_read_only_database(plugin, event_factory, store, monk
     assert (await store.find_profile("10001") is not None) == existing
 
 
-@pytest.mark.parametrize(
-    "delivery,expected",
-    [
-        (DeliveryStatus.CONFIRMED, "ok"),
-        (DeliveryStatus.ACCEPTED, "ok"),
-        (DeliveryStatus.UNKNOWN, "delivery_unknown"),
-        (DeliveryStatus.TIMED_OUT, "delivery_unknown"),
-    ],
-)
-async def test_full_flow_is_serialized_through_delivery(plugin, event_factory, delivery, expected):
-    entered = asyncio.Event()
-    resume = asyncio.Event()
+@pytest.mark.parametrize("pending,success", [
+    (DeliveryStatus.UNKNOWN, DeliveryStatus.CONFIRMED),
+    (DeliveryStatus.TIMED_OUT, DeliveryStatus.ACCEPTED),
+])
+async def test_checkin_serializes_delivery_and_reuses_unconfirmed_card(
+    plugin, daily_event, image_index, monkeypatch, pending, success
+):
+    entered, resume = asyncio.Event(), asyncio.Event()
+    event = daily_event()
 
-    async def prepare(event, card, duplicate, cache, policy):
-        card.path = cache.root / "card.jpg"
+    async def submit(target, *args, **kwargs):
+        if target is event:
+            entered.set()
+            await resume.wait()
+            return pending
+        return success
 
-    async def deliver(*args):
-        entered.set()
-        await resume.wait()
-        return delivery
-
-    checkin_service = plugin.services.checkin_service
-    checkin_service.prepare_record_content = AsyncMock(side_effect=lambda event, r, **kw: r)
-    checkin_service.prepare_daily_card = prepare
-    checkin_service.deliver_daily_card = AsyncMock(side_effect=deliver)
-    checkin_service.settle_checkin = AsyncMock(wraps=checkin_service.settle_checkin)
-    first = asyncio.create_task(checkin_service.run_checkin(event_factory()))
+    send = AsyncMock(side_effect=submit)
+    monkeypatch.setattr("astrbot_plugin_get_px.checkin.application.send_once", send)
+    service = plugin.services.checkin_service
+    service.settle_checkin = AsyncMock(wraps=service.settle_checkin)
+    first = asyncio.create_task(service.run_checkin(event))
     await asyncio.wait_for(entered.wait(), timeout=3)
-    second = asyncio.create_task(checkin_service.run_checkin(event_factory(group="200")))
+    second = asyncio.create_task(service.run_checkin(daily_event("200")))
     await asyncio.sleep(0)
     try:
-        assert checkin_service.settle_checkin.await_count == 1
+        assert service.settle_checkin.await_count == 1
     finally:
         resume.set()
-    for result in await asyncio.gather(first, second):
-        assert isinstance(result, CheckinOutcome)
-        assert result.status == expected and result.delivery_status is delivery
-        assert result.profile.total_days == 1
-    assert checkin_service.settle_checkin.await_count == 2
+    initial, retry = await asyncio.gather(first, second)
+    assert initial.status == "delivery_unknown" and initial.delivery_status is pending
+    assert retry.status == "ok" and retry.delivery_status is success
+    assert retry.profile.total_days == 1 and retry.profile.coins == initial.profile.coins
+    assert service.settle_checkin.await_count == send.await_count == 2
+    assert len(await image_index.get_used_illust_ids(event_scope(event), feature="checkin")) == 1
+    plugin.html_render.assert_awaited_once()
+    plugin.downloader.download_for_send.assert_awaited_once()
 
 
 async def test_paid_refresh_is_atomic_with_daily_record(store):
@@ -345,6 +345,44 @@ async def test_structured_error_and_text_fallback_preserve_award(plugin, event_f
     event.send.assert_not_called()
 
 
+@pytest.mark.parametrize("cancel_after_commit", [False, True])
+async def test_paid_background_survives_theme_change(
+    plugin, store, daily_event, illust_factory, monkeypatch, cancel_after_commit
+):
+    event = daily_event()
+    service = plugin.services.checkin_service
+    plugin.client.query_page.side_effect = [
+        PixivPage([illust_factory(21)]), PixivPage([illust_factory(22)])
+    ]
+    assert (await service.run_checkin(event)).status == "ok"
+    await store.add_coins(user_id="10001", amount=300)
+    balance = (await store.find_profile("10001")).coins
+    refresh = plugin.services.checkin_shop.refresh_background
+    if cancel_after_commit:
+        purchase = store.purchase_background_refresh
+
+        async def cancel(**kwargs):
+            assert (await purchase(**kwargs)).success
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(store, "purchase_background_refresh", cancel)
+        with pytest.raises(asyncio.CancelledError):
+            await refresh(event)
+        event.send.assert_awaited_once()
+    else:
+        assert await refresh(event) is None
+        assert event.send.await_count == 2
+
+    await store.purchase_theme(user_id="10001", theme_id="red", cost=0)
+    result = await service.run_checkin(event)
+    assert result.status == "ok" and result.profile.coins == balance - 100
+    data = plugin.html_render.await_args.args[1]
+    assert data["theme_code"] == "02" and data["artwork_id"] == "22"
+    assert data["artwork_url"] != plugin.html_render.await_args_list[0].args[1]["artwork_url"]
+    assert plugin.client.query_page.await_count == plugin.downloader.download_for_send.await_count == 2
+    plugin.client.illust_detail.assert_not_awaited()
+
+
 async def test_refresh_encoding_failure_releases_real_claim_without_charge(
     plugin, store, image_index, event_factory, monkeypatch
 ):
@@ -360,21 +398,21 @@ async def test_refresh_encoding_failure_releases_real_claim_without_charge(
         ))
         return ""
 
-    monkeypatch.setattr("astrbot_plugin_get_px.checkin.shop._file_to_data_url", fail_encoding)
+    monkeypatch.setattr("astrbot_plugin_get_px.checkin.card._file_to_data_url", fail_encoding)
+    renderer = plugin.services.checkin_renderer
+    release = AsyncMock(wraps=renderer.release_background_claim)
+    monkeypatch.setattr(renderer, "release_background_claim", release)
     message = await plugin.services.checkin_shop.run_refresh_background_locked(event, "10001")
     assert message == "新背景无法处理，本次不扣金币，请稍后重试"
-    assert len(claims) == 1 and claims[0][0] == "checkin_pending"
-    assert claims[0][1].startswith("checkin:inflight:")
+    release.assert_awaited_once()
+    owner = release.await_args.kwargs["owner"]
+    assert owner and claims == [("checkin_pending", f"checkin:inflight:{owner}")]
     assert not image_index._get_conn().execute("SELECT 1 FROM image_usage").fetchall()
     assert await store.get_profile("10001") == before
     event.send.assert_not_awaited()
 
 
 async def test_calendar_outcome_and_direct_services(store, image_index, event_factory, tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
-    from PIL import Image
-
     from astrbot_plugin_get_px.checkin.application import CheckinService
     from astrbot_plugin_get_px.checkin.cache import CheckinCardCache
     from astrbot_plugin_get_px.checkin.calendar import CalendarOutcome
@@ -391,49 +429,28 @@ async def test_calendar_outcome_and_direct_services(store, image_index, event_fa
     async def check_enabled(_event):
         return (enabled, "" if enabled else "签到功能已关闭")
 
-    async def policy(_event=None):
-        return ContentSafetyPolicy(
-            general_only_enabled=True,
-            match_mode="严格",
-            custom_terms=(),
-            blacklisted_illust_ids=(),
-        )
-
     async def render_jpeg(*_a, **_kw):
         path = tmp_path / "cal.jpg"
         Image.new("RGB", (1600, 900), "navy").save(path)
         return str(path)
 
-    cfg = {
-        "checkin_enabled": True,
-        "checkin_bot_name": "neko",
-        "checkin_greeting_mode": "local",
-        "checkin_background_refresh_cost": 100,
-        "checkin_theme_cost": 1500,
-        "checkin_background_mode": "pixiv_daily",
-        "checkin_card_quality_tier": "省流量",
-        "checkin_avatar_enabled": False,
-    }
+    cfg = {"checkin_enabled": True, "checkin_greeting_mode": "local", "checkin_avatar_enabled": False}
     host = SimpleNamespace(
         services=SimpleNamespace(
             checkin_store=store,
             checkin_cache=CheckinCardCache(tmp_path / "cache"),
             image_index=image_index,
-            holiday_calendar=None,
-            checkin_greeting=None,
             html_render=AsyncMock(side_effect=render_jpeg),
-            downloader=SimpleNamespace(download=AsyncMock(), download_for_send=AsyncMock()),
-            recent_artworks=None,
         ),
         data_dir=tmp_path,
         _cfg_bool=lambda k, d: bool(cfg.get(k, d)),
         _cfg_str=lambda k, d: str(cfg.get(k, d)),
-        _cfg_int=lambda k, d, lo, hi: max(lo, min(hi, int(cfg.get(k, d)))),
-        _cfg_float=lambda k, d, lo, hi: max(lo, min(hi, float(cfg.get(k, d)))),
-        _cfg_get=lambda k, d=None: cfg.get(k, d),
-        reward_settings=lambda: CheckinRewardSettings(),
+        _cfg_int=lambda k, d, lo, hi: d,
+        _cfg_float=lambda k, d, lo, hi: d,
+        _cfg_get=cfg.get,
+        reward_settings=CheckinRewardSettings,
         checkin_enabled_for=check_enabled,
-        safety_policy=policy,
+        safety_policy=AsyncMock(return_value=ContentSafetyPolicy(match_mode="严格")),
     )
 
     checkin_service = CheckinService(host)
@@ -454,35 +471,6 @@ async def test_calendar_outcome_and_direct_services(store, image_index, event_fa
     assert "金币不足" in await shop_service.buy_boost(event, "1")
     await store.add_coins(user_id="10001", amount=200)
     assert "成功" in await shop_service.buy_boost(event, "1")
-
-    # Shop refresh failure must not release another owner's checkin_pending claim.
-    await store.add_coins(user_id="10001", amount=100)
-    scope = event_scope(event)
-    assert await image_index.claim_usage(
-        scope=scope, illust_id="777", feature="checkin_pending", user_id="other", owner="other-owner"
-    )
-    shop_service.renderer.prepare_background = AsyncMock(
-        return_value=CardBackground(
-            mode="pixiv_daily",
-            source="pixiv:recommended",
-            illust_id="777",
-            image_path="",
-        )
-    )
-    release = AsyncMock(wraps=shop_service.renderer.release_background_claim)
-    monkeypatch.setattr(shop_service.renderer, "release_background_claim", release)
-    message = await shop_service.run_refresh_background_locked(event, "10001")
-    assert message == "新背景无法处理，本次不扣金币，请稍后重试"
-    shop_service.renderer.prepare_background.assert_awaited_once()
-    owner = shop_service.renderer.prepare_background.await_args.kwargs["owner"]
-    assert owner and owner != "other-owner"
-    release.assert_awaited_once_with(
-        event, shop_service.renderer.prepare_background.return_value, owner=owner
-    )
-    assert [tuple(row) for row in image_index._get_conn().execute(
-        "SELECT feature, source_key FROM image_usage WHERE illust_id='777'"
-    )] == [("checkin_pending", "checkin:inflight:other-owner")]
-    assert await image_index.get_used_illust_ids(scope, feature="checkin") == {"777"}
 
     # Structured CalendarOutcome: ok (miss then hit), invalid_request, disabled, unavailable.
     first = await cmd_service.build_and_send_calendar(event, "2026-06")

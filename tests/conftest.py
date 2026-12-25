@@ -227,6 +227,30 @@ def plugin(plugin_factory):
 
 
 @pytest.fixture
+def daily_event(plugin, store, event_factory, tmp_path):
+    store.date_key = CheckinStore.today_key()
+    plugin.config["checkin_basic"].update(
+        checkin_avatar_enabled=False, checkin_greeting_mode="local"
+    )
+
+    def download(illust, quality, **kwargs):
+        # 每个作品使用不同的像素，能识别“署名换了但仍然用了旧图”。
+        pid = int(illust["id"].split(":")[0])
+        path = tmp_path / f"download-{pid}.png"
+        Image.new("RGB", (80, 120), (pid % 256, 33, 80)).save(path)
+        return str(path), quality, path.stat().st_size
+
+    plugin.downloader.download_for_send.side_effect = download
+
+    def make(group="100"):
+        event = event_factory(group=group)
+        event.get_platform_name = lambda: "qq_official"
+        return event
+
+    return make
+
+
+@pytest.fixture
 def tool_context(event_factory):
     return SimpleNamespace(context=SimpleNamespace(event=event_factory()), tool_call_timeout=60)
 

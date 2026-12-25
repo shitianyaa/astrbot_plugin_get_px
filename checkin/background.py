@@ -133,7 +133,6 @@ class _RenderOptionsSnapshot:
     background_refresh_cost: int
     request_timeout: float
     filter_manga: bool
-    pixiv_token_configured: bool
 
 def resolve_dep(host, name: str, default=None):
     """Read a live attribute from host, falling back to host.services."""
@@ -166,7 +165,6 @@ def read_checkin_render_options(host):
         ),
         request_timeout=host._cfg_float("request_timeout", 30.0, 5.0, 120.0),
         filter_manga=host._cfg_bool("filter_manga", True),
-        pixiv_token_configured=bool(host._cfg_str("pixiv_refresh_token", "")),
     )
 
 async def read_safety_policy(host, event: AstrMessageEvent | None = None):
@@ -190,25 +188,12 @@ def record_checkin_render_tier(record: CheckinRecord) -> str:
         getattr(record, "render_tier", DEFAULT_CHECKIN_RENDER_TIER)
     )
 
-def select_pixiv_detail_page(illust: dict, page: int) -> dict | None:
-    """把 Pixiv 详情转换为 Lolicon 记录所指向的具体页面。"""
-    if page < 0:
-        return None
-    meta_pages = illust.get("meta_pages") or []
-    if not meta_pages:
-        return illust if page == 0 else None
-    if page >= len(meta_pages):
-        return None
-    page_data = meta_pages[page] or {}
-    page_urls = page_data.get("image_urls") or {}
-    selected = dict(illust)
-    selected["id"] = f"{illust['id']}:{page}"
-    selected["meta_single_page"] = {
-        "original_image_url": str(page_urls.get("original") or "")
-    }
-    selected["image_urls"] = dict(page_urls)
-    selected["meta_pages"] = [page_data]
-    return selected
+
+def background_blocked(illust_id: str, policy) -> bool:
+    # 去重区分页码，作品黑名单对整个 PID 生效。
+    pid = usage_id(illust_id).partition(":")[0].strip().lstrip("0")
+    return bool(pid and pid in policy.blacklisted_illust_ids)
+
 
 def _checkin_background_mode_label(background: CardBackground | None) -> str:
     mode = getattr(background, "mode", "") or "none"
@@ -278,136 +263,39 @@ class CheckinBackgroundService:
         record: CheckinRecord,
         *,
         policy=None,
+        saved: CardBackground | None = None,
     ) -> CardBackground:
-        opts = self.render_options()
-        saved = checkin_background_from_record(record)
+        saved = saved or checkin_background_from_record(record)
+        # 不能把被拒作品的标题、作者或 ID 作为占位卡的附加消息发出。
+        fallback = CardBackground(mode="fallback", source="fallback")
         if record.background_mode == "custom":
-            custom_path = self.resolve_custom_background_path(opts.custom_background)
+            custom_path = self.resolve_custom_background_path(
+                self.render_options().custom_background
+            )
             if custom_path is not None:
-                logger.debug(f"{LOG_PREFIX} 签到背景恢复完成: mode=custom")
                 return replace(saved, image_path=str(custom_path), mode="custom")
             logger.warning(
-                f"{LOG_PREFIX} 签到背景恢复失败: mode=custom "
-                f"reason=custom_file_unavailable"
+                f"{LOG_PREFIX} 签到背景恢复失败: mode=custom reason=custom_file_unavailable"
             )
-            return replace(saved, mode="fallback")
+            return fallback
 
-        if not record.background_illust_id:
-            logger.debug(f"{LOG_PREFIX} 签到背景恢复跳过: reason=no_persisted_illust")
-            return replace(saved, mode="fallback")
-
+        if record.background_mode != "pixiv_daily" or not saved.illust_id:
+            return fallback
         if policy is None:
             policy = await read_safety_policy(self.host, event)
-        source = str(record.background_source or "")
-        detail_id_text = str(record.background_illust_id)
-        detail_page = 0
-        if source.startswith("lolicon:"):
-            detail_id_text, separator, page_text = detail_id_text.partition(":")
-            if separator:
-                try:
-                    detail_page = int(page_text)
-                except ValueError:
-                    logger.warning(
-                        f"{LOG_PREFIX} 签到背景恢复失败: "
-                        f"reason=invalid_lolicon_page"
-                    )
-                    return replace(saved, mode="fallback")
-            if not opts.pixiv_token_configured:
-                logger.warning(
-                    f"{LOG_PREFIX} 签到背景恢复失败: "
-                    f"reason=lolicon_restore_requires_pixiv_token"
-                )
-                return replace(saved, mode="fallback")
-        try:
-            detail_id = int(detail_id_text)
-        except ValueError:
-            logger.warning(
-                f"{LOG_PREFIX} 签到背景恢复失败: reason=invalid_illust_id"
-            )
-            return replace(saved, mode="fallback")
-        client = resolve_dep(self.host, "client")
-        if client is None and callable(getattr(self.host, "_init_client", None)):
-            self.host._init_client()
-            client = resolve_dep(self.host, "client")
-        if client is None:
-            logger.warning(
-                f"{LOG_PREFIX} 签到背景恢复失败: reason=pixiv_client_unavailable"
-            )
-            return replace(saved, mode="fallback")
-
-        try:
-            illust = await client.illust_detail(detail_id)
-            if not illust:
-                logger.warning(
-                    f"{LOG_PREFIX} 签到背景恢复失败: reason=detail_not_found "
-                    f"illust_id={record.background_illust_id}"
-                )
-                return replace(saved, mode="fallback")
-            if source.startswith("lolicon:"):
-                illust = select_pixiv_detail_page(illust, detail_page)
-                if not illust:
-                    logger.warning(
-                        f"{LOG_PREFIX} 签到背景恢复失败: "
-                        f"reason=detail_page_not_found "
-                        f"illust_id={record.background_illust_id}"
-                    )
-                    return replace(saved, mode="fallback")
-            if blacklist_reason_for_illust(
-                illust, record.background_illust_id, policy
-            ):
-                logger.warning(
-                    f"{LOG_PREFIX} 签到背景恢复被内容安全策略拒绝: "
-                    f"illust_id={record.background_illust_id}"
-                )
-                return replace(saved, mode="fallback")
-            if not filter_illusts_by_aspect_ratio(
-                [illust],
-                CHECKIN_ARTWORK_TARGET_RATIO,
-                CHECKIN_ARTWORK_TOLERANCE,
-            ):
-                logger.warning(
-                    f"{LOG_PREFIX} 签到背景恢复拒绝非 3:4 作品 {record.background_illust_id}"
-                )
-                return replace(saved, mode="fallback")
-            if source.startswith("lolicon:"):
-                illust = dict(illust)
-                illust["_source"] = "lolicon"
-
-            saved_quality = str(getattr(record, "background_quality", "") or "")
-            background_quality = saved_quality or get_checkin_render_tier(
-                record_checkin_render_tier(record)
-            ).background_quality
-            downloader = resolve_dep(self.host, "downloader")
-            path, actual_quality, file_size = await downloader.download_for_send(
-                illust,
-                background_quality,
-                timeout=opts.request_timeout,
-                size_limit_bytes=0,
-                log_context=f"[签到背景恢复] 作品 {record.background_illust_id}",
-            )
-            logger.debug(
-                f"{LOG_PREFIX} 签到背景恢复完成: mode=pixiv_daily "
-                f"source={source.partition(':')[0] or 'unknown'} "
-                f"illust_id={record.background_illust_id} quality={actual_quality}"
-            )
-            return CardBackground(
-                image_path=path,
-                mode="pixiv_daily",
-                source=record.background_source,
-                illust_id=record.background_illust_id,
-                title=record.background_title,
-                author=record.background_author,
-                illust=illust,
-                quality=actual_quality,
-                file_size=file_size,
-            )
-        except Exception as e:
-            logger.warning(
-                f"{LOG_PREFIX} 签到背景恢复失败，使用占位图: "
-                f"illust_id={record.background_illust_id} "
-                f"error_type={type(e).__name__}"
-            )
-            return replace(saved, mode="fallback")
+        if background_blocked(saved.illust_id, policy):
+            logger.info(f"{LOG_PREFIX} 签到背景恢复被拒绝: reason=blacklisted")
+            return fallback
+        cache = resolve_dep(self.host, "checkin_cache")
+        if cache is None:
+            return fallback
+        data_url = await asyncio.to_thread(
+            cache.get_background_image, record, policy.cache_identity(), saved
+        )
+        if not data_url:
+            return fallback
+        logger.debug(f"{LOG_PREFIX} 签到背景恢复完成: mode=pixiv_daily cache_hit=yes")
+        return replace(saved, image_path="", data_url=data_url)
 
     async def prepare_background(
         self,
@@ -542,7 +430,7 @@ class CheckinBackgroundService:
     async def background_allowed(
         self, illust: dict, illust_id: str, policy
     ) -> bool:
-        if not illust_id:
+        if not illust_id or background_blocked(illust_id, policy):
             return False
         return not blacklist_reason_for_illust(illust, illust_id, policy)
 

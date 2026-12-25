@@ -4,6 +4,7 @@ import asyncio
 import base64
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
+import os
 from pathlib import Path
 import re
 import threading
@@ -28,10 +29,9 @@ from astrbot_plugin_get_px.checkin.greeting import (
     DEFAULT_CHECKIN_GREETING_PROMPT,
 )
 from astrbot_plugin_get_px.checkin.calendar import HolidayCalendar
-from astrbot_plugin_get_px.checkin.models import CHECKIN_THEMES
+from astrbot_plugin_get_px.checkin.models import CHECKIN_THEMES, resolve_checkin_theme
 from astrbot_plugin_get_px.pixiv.client import PixivPage
 from astrbot_plugin_get_px.pixiv.safety import event_scope
-from astrbot_plugin_get_px.pixiv.delivery import DeliveryStatus
 from astrbot_plugin_get_px.pixiv.downloader import ImageDownloader
 from astrbot_plugin_get_px.pixiv.usage import usage_id
 
@@ -62,6 +62,30 @@ def test_self_contained_css_and_woff2(theme):
     for encoded in fonts:
         font = base64.b64decode(encoded, validate=True)
         assert font.startswith(b"wOF2") and int.from_bytes(font[8:12], "big") == len(font)
+
+
+def test_theme_aliases_and_shared_template_layout(monkeypatch, tmp_path):
+    assert resolve_checkin_theme("蓝晒").theme_id == "blue"
+    assert resolve_checkin_theme("浅蓝").theme_id == "blue"
+    assert resolve_checkin_theme("墨鲤").theme_id == "yellow"
+    assert resolve_checkin_theme("黄黑").theme_id == "yellow"
+    assert resolve_checkin_theme("双鲤").theme_id == "yellow"
+    assert not (ROOT / "templates/checkin_themes/blue/index.html").exists()
+    assert not (ROOT / "templates/checkin_themes/yellow/index.html").exists()
+    # 通用底座下省略 artwork.svg 也应可正常加载，不残留占位注释。
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    (bare / "style.css").write_text(":root { --ink: #111; }", encoding="utf-8")
+    monkeypatch.setattr(
+        "astrbot_plugin_get_px.checkin.card.get_checkin_theme",
+        lambda _id: SimpleNamespace(theme_id="bare", template_dir=lambda _root: bare),
+    )
+    get_checkin_card_template.cache_clear()
+    try:
+        rendered = get_checkin_card_template("bare")
+        assert "--ink: #111;" in rendered and "__CHECKIN_CARD_ARTWORK__" not in rendered
+    finally:
+        get_checkin_card_template.cache_clear()
 
 
 def test_help_asset_decodes():
@@ -112,11 +136,12 @@ async def test_background_skips_landscape_and_releases_claim(
         event, signed.record, owner="owner-bg"
     )
     assert bg.illust_id == "2" and plugin.client.query_page.await_count == 2
+    renderer = plugin.services.checkin_renderer
+    await renderer.release_background_claim(event, bg, owner="other")
+    await renderer.release_background_claim(event, bg)
     assert await image_index.get_used_illust_ids(scope, feature="checkin") == {"2"}
     assert not await image_index.get_used_illust_ids(scope)
-    await plugin.services.checkin_renderer.release_background_claim(
-        event, bg, owner="owner-bg"
-    )
+    await renderer.release_background_claim(event, bg, owner="owner-bg")
     assert not await image_index.get_used_illust_ids(scope, feature="checkin")
 
 
@@ -220,41 +245,65 @@ async def test_calendar_prefers_fresh_landscape_across_sources(plugin, event_fac
 
 
 @pytest.mark.asyncio
-async def test_daily_card_identity_uses_effective_rules_across_groups(plugin, event_factory, signed):
-    async def key(group, tier="清晰"):
-        event = event_factory(group=group)
-        policy = await plugin.safety_policy(event)
-        return plugin.services.checkin_renderer.card_cache_key(
-            event,
-            profile=signed.profile,
-            record=signed.record,
-            background=None,
-            bot_name="neko",
-            policy=policy,
-            render_tier=tier,
-        )
+async def test_reselected_background_is_scoped_by_policy_and_survives_theme_change(
+    plugin, store, daily_event, illust_factory
+):
+    run = plugin.services.checkin_service.run_checkin
+    group = await plugin.safety_service.save_group({
+        "name": "分组", "sessions": ["bot:GroupMessage:100"], "allow_r18": True,
+    })
+    plugin.client.query_page.side_effect = [
+        PixivPage([illust_factory(47, x_restrict=1, title="旧作品", user={"name": "旧作者"})]),
+        PixivPage([illust_factory(82, title="", user={})]),
+        PixivPage([illust_factory(83)]),
+    ]
 
-    standard = await key("100")
-    assert await key("200") == standard
-    assert await key("100", "极致") != standard
-    group = await plugin.safety_service.save_group(
-        {
-            "name": "分组",
-            "sessions": ["bot:GroupMessage:200"],
-            "allow_r18": True,
-        }
-    )
-    relaxed = await key("200")
-    assert relaxed != standard == await key("100")
+    async def render(group_id, expected):
+        assert (await run(daily_event(group_id))).status == "ok"
+        data = plugin.html_render.await_args.args[1]
+        assert data["artwork_id"] == expected
+        return data
+
+    original = await render("100", "47")
+    selected = await render("200", "82")
+    assert selected["artwork_url"] != original["artwork_url"]
+    assert not selected["artwork_title"] and not selected["artwork_author"]
+    assert (await store.get_today_record("10001")).background_illust_id == "47"
+    await store.purchase_theme(user_id="10001", theme_id="blue", cost=0)
+    assert (await render("200", "82"))["artwork_url"] == selected["artwork_url"]
+    assert (await render("100", "47"))["artwork_url"] == original["artwork_url"]
+    assert plugin.client.query_page.await_count == 2
     await plugin.safety_service.remove_group(group["group_id"])
-    assert await key("200") == standard
-    await plugin.safety_service.update_global({"global_blacklisted_illust_ids": ["8"]})
-    assert await key("100") not in {standard, relaxed}
+    assert (await run(daily_event("100"))).status == "ok"
+    assert plugin.html_render.await_count == 4
+    assert plugin.checkin_cache.clear()[1] > 0
+    assert not list(plugin.checkin_cache.root.rglob("*.bg"))
+    await render("100", "83")
+    assert plugin.client.query_page.await_count == 3
+    plugin.client.illust_detail.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("damage", ["truncated", "wrong_size"])
-async def test_concurrent_cache_miss_and_corruption_rebuild(tmp_path, damage):
+async def test_blacklisted_page_reselects_without_reading_or_leaking_old_artwork(
+    plugin, daily_event, illust_factory, monkeypatch
+):
+    plugin.client.query_page.return_value = PixivPage([illust_factory("47:2")])
+    run = plugin.services.checkin_service.run_checkin
+    assert (await run(daily_event())).status == "ok"
+    await plugin.safety_service.update_global({"global_blacklisted_illust_ids": ["47"]})
+    read = Mock(wraps=plugin.checkin_cache.get_background_image)
+    monkeypatch.setattr(plugin.checkin_cache, "get_background_image", read)
+    event = daily_event()
+    assert (await run(event)).status == "ok"
+    read.assert_not_called()
+    assert plugin.client.query_page.await_count == 2
+    data = plugin.html_render.await_args.args[1]
+    assert not data["artwork_url"] and not data["artwork_id"]
+    assert len(event.send.await_args.args[0].chain) == 1
+
+
+@pytest.mark.asyncio
+async def test_concurrent_cache_miss_and_corruption_rebuild(tmp_path):
     cache = CheckinCardCache(tmp_path / "cards")
     day = CheckinStore.today_key()
     key = cache.cache_key(date_key=day, user_id="1", template_version="v1", view_model={"a": 1, "b": 2})
@@ -263,11 +312,9 @@ async def test_concurrent_cache_miss_and_corruption_rebuild(tmp_path, damage):
     paths = await asyncio.gather(*(cache.store(day, key, render) for _ in range(6)))
     render.assert_awaited_once()
     assert len(set(paths)) == 1 and paths[0] == cache.get(day, key)
-    if damage == "truncated":
-        paths[0].write_bytes(b"bad")
-    else:
-        jpeg(paths[0], (12, 12))
+    paths[0].write_bytes(b"bad")
     assert cache.get(day, key) is None
+    jpeg(paths[0], (12, 12))
     rebuilt = await cache.store(day, key, render)
     assert render.await_count == 2 and cache.get(day, key) == rebuilt
     with Image.open(rebuilt) as image:
@@ -275,77 +322,70 @@ async def test_concurrent_cache_miss_and_corruption_rebuild(tmp_path, damage):
 
 
 @pytest.mark.asyncio
-async def test_clear_skips_active_background_and_removes_idle_cards(tmp_path):
-    cache = CheckinCardCache(tmp_path / "cards")
-    day, key = CheckinStore.today_key(), "b" * 64
-    source = jpeg(tmp_path / "source.jpg")
-    cache.store_background(day, key, CardBackground(title="active"))
-    idle = await cache.store(day, "a" * 64, lambda: source)
-    size = idle.stat().st_size
+async def test_clear_skips_active_background_and_expiry_removes_it(plugin, daily_event, monkeypatch):
+    cache = plugin.checkin_cache
+    publish = os.replace
+    cleared = []
 
-    async def render():
-        assert await asyncio.to_thread(cache.clear) == (size, 1, 1)
-        assert not idle.exists()
-        return source
+    def clear_during_publish(source, target):
+        if Path(target).suffix == ".json" and Path(target).parent.parent == cache.root:
+            # 已经发布 .bg，摘要仍是 .tmp。两者都要保留，旧成卡应被清理。
+            cleared.append(cache.clear())
+        return publish(source, target)
 
-    card = await cache.store(day, key, render)
-    assert card.is_file() and cache.get_background(day, key).title == "active"
-    assert cache.clear()[1:] == (2, 0)
+    monkeypatch.setattr(os, "replace", clear_during_publish)
+    assert (await plugin.services.checkin_service.run_checkin(daily_event())).status == "ok"
+    assert len(cleared) == 1 and cleared[0][0] > 0 and cleared[0][1:] == (1, 2)
+    assert {p.suffix for p in cache.root.rglob("*") if p.is_file()} == {".json", ".bg"}
+    tomorrow = date.fromisoformat(CheckinStore.today_key()) + timedelta(days=1)
+    assert cache.cleanup_expired(today=tomorrow) == 1
+    assert not list(cache.root.iterdir())
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("restore", [False, True])
-async def test_duplicate_background_does_not_consume_another_claim(
-    plugin, store, image_index, event_factory, monkeypatch, restore
+async def test_lolicon_card_and_local_redraw_preserve_another_claim(
+    plugin, store, image_index, daily_event, illust_factory, tmp_path
 ):
-    store.date_key = CheckinStore.today_key()
-    plugin.config["checkin_basic"]["checkin_avatar_enabled"] = False
-    service = plugin.services.checkin_service
-    service.prepare_record_content = AsyncMock(side_effect=lambda event, r, **kw: r)
-    monkeypatch.setattr(
-        "astrbot_plugin_get_px.checkin.application.send_once",
-        AsyncMock(return_value=DeliveryStatus.CONFIRMED),
+    plugin.config["pixiv_source"].update(pixiv_refresh_token="", preferred_image_source="Lolicon")
+    pixiv, plugin.client = plugin.client, None
+    plugin.lolicon_client = SimpleNamespace(
+        available=True, random=AsyncMock(return_value=[illust_factory("47:2", pid="47")])
     )
-    assert (await service.run_checkin(event_factory(group="A"))).status == "ok"
-    target = event_factory(group="B")
-    illust_id = (await store.get_today_record("10001")).background_illust_id
-    assert illust_id and await service.renderer.claim_background_usage(target, illust_id, owner="B")
+    plugin.wire_services()
+    service = plugin.services.checkin_service
+    assert (await service.run_checkin(daily_event())).status == "ok"
+    artwork = plugin.html_render.await_args.args[1]["artwork_url"]
+    background, = plugin.checkin_cache.root.rglob("*.bg")
+    assert not (tmp_path / "download-47.png").exists()
+    target = daily_event("200")
+    assert await service.renderer.claim_background_usage(target, "47:2", owner="B")
 
     def rows():
         return {tuple(row) for row in image_index._get_conn().execute(
             "SELECT feature, source_key FROM image_usage WHERE scope=? AND illust_id=?",
-            (event_scope(target), illust_id),
+            (event_scope(target), "47:2"),
         )}
 
-    if restore:
-        monkeypatch.setattr(plugin.checkin_cache, "get", lambda *a, **kw: None)
+    expected = {("checkin", "checkin"), ("checkin_pending", "checkin:inflight:B")}
     assert (await service.run_checkin(target)).status == "ok"
-    assert plugin.client.illust_detail.await_count == int(restore)
-    assert rows() == {("checkin", "checkin"), ("checkin_pending", "checkin:inflight:B")}
-    await service.renderer.release_background_claim(
-        target, CardBackground(mode="pixiv_daily", source="pixiv:recommended", illust_id=illust_id),
-        owner="B",
-    )
-    assert rows() == {("checkin", "checkin")}
-
-
-@pytest.mark.asyncio
-async def test_unknown_submission_keeps_background_and_retry_uses_cache(
-    plugin, store, image_index, event_factory, monkeypatch
-):
-    store.date_key = CheckinStore.today_key()
-    event = event_factory()
-    plugin.services.checkin_service.prepare_record_content = AsyncMock(side_effect=lambda event, r, **kw: r)
-    send = AsyncMock(side_effect=[DeliveryStatus.UNKNOWN, DeliveryStatus.CONFIRMED])
-    monkeypatch.setattr("astrbot_plugin_get_px.checkin.application.send_once", send)
-    result = await plugin.services.checkin_service.run_checkin(event)
-    assert result.status == "delivery_unknown" and send.await_count == 1
-    assert len(await image_index.get_used_illust_ids(event_scope(event), feature="checkin")) == 1
-    again = await plugin.services.checkin_service.run_checkin(event_factory())
-    assert again.status == "ok" and again.profile.coins == result.profile.coins
-    assert (await store.find_profile("10001")).total_days == 1
     plugin.html_render.assert_awaited_once()
+    assert rows() == expected
+
+    # 重复签到沿用数据库中的画质，切换持久化档位并更换主题以触发重绘。
+    await store.purchase_theme(user_id="10001", theme_id="blue", cost=0)
+    await store.update_record_render_tier(user_id="10001", date_key=store.date_key, render_tier="清晰")
+    plugin.html_render.side_effect = lambda *a, **kw: str(jpeg(tmp_path / "high.jpg", (1248, 702)))
+    assert (await service.run_checkin(target)).status == "ok"
+    call = plugin.html_render.await_args
+    assert call.kwargs["options"]["device_scale_factor_level"] == "high"
+    assert call.args[1]["theme_code"] == "01" and call.args[1]["artwork_url"] == artwork
+    assert background.read_bytes() == base64.b64decode(artwork.split(",")[1])
+    plugin.lolicon_client.random.assert_awaited_once()
     plugin.downloader.download_for_send.assert_awaited_once()
+    pixiv.illust_detail.assert_not_awaited()
+    assert rows() == expected
+    await service.renderer.release_background_usage(target, "47:2", owner="B")
+    assert rows() == {("checkin", "checkin")}
 
 
 @pytest.mark.asyncio
@@ -491,13 +531,11 @@ def _qq_official_event(event_factory, *, user="123456789012345", sender_avatar=N
 
 @pytest.mark.asyncio
 async def test_qq_avatar_failure_retries_then_reuses_healthy_card(
-    plugin, store, event_factory, monkeypatch
+    plugin, store, event_factory
 ):
     store.date_key = CheckinStore.today_key()
+    plugin.config["checkin_basic"]["checkin_greeting_mode"] = "local"
     service = plugin.services.checkin_service
-    service.prepare_record_content = AsyncMock(side_effect=lambda event, r, **kw: r)
-    send = AsyncMock(return_value=DeliveryStatus.CONFIRMED)
-    monkeypatch.setattr("astrbot_plugin_get_px.checkin.application.send_once", send)
     source = "https://thirdqq.qlogo.cn/qqapp/12345/temporary/100"
     download = plugin.downloader.download
     download.side_effect = [TimeoutError(), download.return_value]
@@ -506,6 +544,7 @@ async def test_qq_avatar_failure_retries_then_reuses_healthy_card(
         event.get_extra = Mock(wraps=event.get_extra)
         result = await service.run_checkin(event)
         assert result.status == "ok" and result.profile.total_days == 1
+        event.send.assert_awaited_once()
         reads = [c for c in event.get_extra.call_args_list if c.args[0] == "sender_avatar"]
         assert len(reads) == 1
         assert download.await_count == plugin.html_render.await_count == min(i + 1, 2)
@@ -513,7 +552,7 @@ async def test_qq_avatar_failure_retries_then_reuses_healthy_card(
     assert placeholder.args[1]["avatar_url"] == ""
     assert recovered.args[1]["avatar_url"].startswith("data:image/")
     assert all(c.args[0] == source for c in download.await_args_list)
-    assert send.await_count == 3
+    plugin.downloader.download_for_send.assert_awaited_once()
     assert len(list(plugin.checkin_cache.root.rglob("*.jpg"))) == 2
 
 
@@ -522,19 +561,17 @@ async def test_avatar_cache_key_and_render_share_inputs_across_config_change(
     plugin, store, event_factory, monkeypatch
 ):
     store.date_key = CheckinStore.today_key()
+    # 越界回退到 100，下一次请求才使用合法上限 300。
+    plugin.config["checkin_shop"]["checkin_background_refresh_cost"] = 500
+    plugin.config["checkin_basic"]["checkin_greeting_mode"] = "local"
     service = plugin.services.checkin_service
-    service.prepare_record_content = AsyncMock(side_effect=lambda event, r, **kw: r)
-    monkeypatch.setattr(
-        "astrbot_plugin_get_px.checkin.application.send_once",
-        AsyncMock(return_value=DeliveryStatus.CONFIRMED),
-    )
     source = "https://q.qlogo.cn/qqapp/12345/initial/100"
     event = _qq_official_event(event_factory, sender_avatar=source)
     lookup = service.renderer.get_cached_card
 
     async def change_after_lookup(*args, **kwargs):
         found = await lookup(*args, **kwargs)
-        plugin.config["checkin_shop"]["checkin_background_refresh_cost"] = 200
+        plugin.config["checkin_shop"]["checkin_background_refresh_cost"] = 300
         plugin.config["checkin_basic"]["checkin_avatar_enabled"] = False
         event.set_extra("sender_avatar", "https://q.qlogo.cn/qqapp/12345/changed/100")
         return found
@@ -544,7 +581,7 @@ async def test_avatar_cache_key_and_render_share_inputs_across_config_change(
     assert plugin.downloader.download.await_args.args[0] == source
     assert plugin.html_render.await_args.args[1]["background_refresh_cost"] == 100
     assert (await service.run_checkin(event)).status == "ok"
-    assert plugin.html_render.await_args.args[1]["background_refresh_cost"] == 200
+    assert plugin.html_render.await_args.args[1]["background_refresh_cost"] == 300
     assert plugin.html_render.await_args.args[1]["avatar_url"] == ""
     plugin.downloader.download.assert_awaited_once()
 
@@ -769,66 +806,3 @@ async def test_qq_official_avatar_download_or_verify_failure_falls_back_cleanly(
     assert "Referer" not in session.get.call_args.kwargs["headers"]
     assert not list(dl_dir.iterdir())
     assert logged and all(avatar_url not in msg and "secret-avatar" not in msg for msg in logged)
-
-
-@pytest.mark.asyncio
-async def test_checkin_pending_owner_isolation_and_refresh_cost_clamp(
-    plugin, event_factory, image_index, signed
-):
-    from astrbot_plugin_get_px.checkin.card import CheckinRenderer
-
-    event = event_factory()
-    scope = event_scope(event)
-    assert await image_index.claim_usage(
-        scope=scope, illust_id="9001", feature="checkin_pending", user_id="u1", owner="owner-a"
-    )
-    bg = CardBackground(
-        mode="pixiv_daily",
-        source="pixiv:recommended",
-        illust_id="9001",
-        title="Held",
-        author="Artist",
-    )
-    renderer = CheckinRenderer(plugin)
-    await renderer.release_background_claim(event, bg, owner="owner-b")
-    await renderer.release_background_claim(event, bg)
-    assert await image_index.get_used_illust_ids(scope, feature="checkin") == {"9001"}
-
-    await renderer.release_background_claim(event, bg, owner="owner-a")
-    assert not await image_index.get_used_illust_ids(scope, feature="checkin")
-
-    # Renderer uses 0..300 bounds matching _conf_schema.json (out-of-range falls back to default 100).
-    plugin.config["checkin_shop"]["checkin_background_refresh_cost"] = 500
-    data = await renderer.prepare_card_data(
-        event,
-        profile=signed.profile,
-        record=signed.record,
-        background=None,
-        bot_name="neko",
-    )
-    assert data["background_refresh_cost"] == 100
-    plugin.config["checkin_shop"]["checkin_background_refresh_cost"] = 300
-    data_max = await renderer.prepare_card_data(
-        event,
-        profile=signed.profile,
-        record=signed.record,
-        background=None,
-        bot_name="neko",
-    )
-    assert data_max["background_refresh_cost"] == 300
-    assert (
-        renderer.card_cache_key(
-            event,
-            profile=signed.profile,
-            record=signed.record,
-            background=None,
-            bot_name="neko",
-        )
-        == renderer.card_cache_key(
-            event,
-            profile=signed.profile,
-            record=replace(signed.record),
-            background=None,
-            bot_name="neko",
-        )
-    )

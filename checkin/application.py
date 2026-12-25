@@ -10,16 +10,23 @@ from astrbot.api import logger
 from astrbot.api.all import Image, Plain
 from astrbot.api.event import AstrMessageEvent
 
+from ..async_utils import run_locked_io
 from ..pixiv.delivery import DeliveryNotSubmitted, DeliveryStatus, send_once
 from ..pixiv.downloader import cleanup
 from .background import (
     CHECKIN_BACKGROUND_REFRESH_COST_MAX,
+    background_blocked,
     checkin_background_from_record,
     read_safety_policy,
     record_checkin_render_tier,
     resolve_dep,
 )
-from .card import BackgroundEncodingError, CardRenderInputs, CheckinRenderer
+from .card import (
+    BackgroundEncodingError,
+    CardRenderInputs,
+    CheckinRenderer,
+    inline_online_background,
+)
 from .content import CheckinContent, resolve_checkin_content
 from .greeting import DEFAULT_CHECKIN_GREETING_PROMPT
 from .models import (
@@ -148,6 +155,20 @@ def exclude_checkin_message(plugin, event: AstrMessageEvent, delivery_meta: dict
         )
     except Exception as exc:
         logger.warning(f"{LOG_PREFIX} 签到消息排除记录失败: error_type={type(exc).__name__}")
+
+
+async def cache_online_background(
+    cache, record: CheckinRecord, safety_identity: dict, background: CardBackground | None
+) -> None:
+    """只发布本次新下载的背景。缓存故障不能改变已提交的送达或扣费结果。"""
+    if cache is None or not background or not background.image_path or not background.data_url:
+        return
+    try:
+        await run_locked_io(cache.store_background, record, safety_identity, background)
+    except Exception as exc:
+        logger.warning(
+            f"{LOG_PREFIX} 签到背景缓存写入失败: error_type={type(exc).__name__}"
+        )
 
 
 def event_username(event: AstrMessageEvent, default: str) -> str:
@@ -449,19 +470,6 @@ class CheckinService:
             reward_settings=read_reward_settings(self.host),
         )
 
-    def daily_variant_key(self, event, card: _CheckinCard, tier: str) -> str:
-        return self.renderer.card_cache_key(
-            event,
-            profile=card.profile,
-            record=card.record,
-            background=checkin_background_from_record(card.record),
-            bot_name=card.bot_name,
-            user_title=card.user_title,
-            render_tier=tier,
-            safety_identity=card.safety_identity,
-            inputs=card.inputs,
-        )
-
     async def select_daily_background(
         self, event: AstrMessageEvent, card: _CheckinCard, policy
     ) -> None:
@@ -492,11 +500,13 @@ class CheckinService:
     ) -> None:
         record = card.record
         if duplicate:
-            variant = self.daily_variant_key(event, card, card.preferred_tier)
-            card.background = (
-                await asyncio.to_thread(cache.get_background, record.date_key, variant)
-                or checkin_background_from_record(record)
-            )
+            card.background = checkin_background_from_record(record)
+            if record.background_mode == "pixiv_daily":
+                variant = await asyncio.to_thread(
+                    cache.get_background, record, card.safety_identity
+                )
+                if variant is not None:
+                    card.background = variant
         else:
             await self.select_daily_background(event, card, policy)
 
@@ -512,14 +522,15 @@ class CheckinService:
             safety_identity=card.safety_identity,
             inputs=card.inputs,
         )
-        card.path, card.actual_tier = await self.renderer.get_cached_card(
-            event, background=card.background, **options
-        )
+        if not card.background or not background_blocked(card.background.illust_id, policy):
+            card.path, card.actual_tier = await self.renderer.get_cached_card(
+                event, background=card.background, **options
+            )
         card.cache_hit = card.path is not None
         if not card.cache_hit and duplicate:
             card.stage = "background_restore"
             card.background = await self.renderer.restore_background(
-                event, record, policy=policy
+                event, record, policy=policy, saved=card.background
             )
             if (
                 card.background.mode != "pixiv_daily"
@@ -537,6 +548,12 @@ class CheckinService:
         if not card.cache_hit:
             card.stage = "card_render"
             try:
+                if (
+                    card.background
+                    and card.background.mode == "pixiv_daily"
+                    and not card.background.data_url
+                ):
+                    card.background = await inline_online_background(card.background)
                 card.path, card.actual_tier = await self.renderer.render_card_with_fallback(
                     event, background=card.background, **options
                 )
@@ -608,7 +625,7 @@ class CheckinService:
         except DeliveryNotSubmitted:
             raise
         except asyncio.CancelledError as exc:
-            # 保留派生背景摘要后再传播取消，重选卡片也可按原背景复用。
+            # 写入背景图与摘要后再传播取消，保留已提交的重选结果。
             submission_cancelled = exc
             delivery_status = DeliveryStatus.UNKNOWN
         if delivery_status is DeliveryStatus.FAILED:
@@ -616,18 +633,7 @@ class CheckinService:
         # 提交后即使辅助记录写入失败，也不撤销背景或补发文本。
         card.claim_held = False
         exclude_checkin_message(self.host, event, delivery_meta)
-        if not card.cache_hit:
-            try:
-                key = self.daily_variant_key(
-                    event, card, record_checkin_render_tier(card.record)
-                )
-                await asyncio.to_thread(
-                    cache.store_background, card.record.date_key, key, background
-                )
-            except Exception as exc:
-                logger.warning(
-                    f"{LOG_PREFIX} 签到背景缓存写入失败: error_type={type(exc).__name__}"
-                )
+        await cache_online_background(cache, card.record, card.safety_identity, background)
         if delivery_status is DeliveryStatus.UNKNOWN:
             logger.warning(f"{LOG_PREFIX} 签到卡送达未知，保留背景与缓存: delivery_status=unknown retry=no")
             if submission_cancelled is not None:

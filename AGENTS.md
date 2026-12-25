@@ -21,7 +21,7 @@
 - 安全分组使用完整 UMO，单会话单组，R18 默认关闭。全局词和作品黑名单始终生效，策略异常拒绝取图。
 - `pixiv/usage.py` 统一维护历史与占用。普通取图 10 分钟，签到 2 个北京时间自然日，分页按业务隔离 24 小时。
 - 指令和工具共用选图、发送与结算。指定作品仍检查在途占用。超时或送达未知禁止自动补发。
-- 签到主题与日历必须自包含，内联 CSS、base64 字体和图片，禁止外部 URL。
+- 签到主题与日历必须自包含，内联 CSS、base64 字体和图片，禁止外部 URL；无自带 `index.html` 的主题默认复用 `templates/checkin_themes/_shared/`（`artwork.svg` 可选）。
 - 日志只用 `from astrbot.api import logger`，中文事件描述配 `snake_case=value`。禁止吞异常或回退到 `logging`。
 - 行为或配置变化同步更新 README、相关文档、Schema 与测试。`Progress/` 仅限本地，禁止提交或推送。
 

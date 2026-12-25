@@ -133,7 +133,6 @@ class CheckinRenderOptions:
     background_refresh_cost: int
     request_timeout: float
     filter_manga: bool
-    pixiv_token_configured: bool
 
 
 @dataclass(frozen=True)
@@ -1085,7 +1084,6 @@ class GetPxPlugin(Star):
             ),
             request_timeout=self._cfg_float("request_timeout", 30.0, 5.0, 120.0),
             filter_manga=self._cfg_bool("filter_manga", True),
-            pixiv_token_configured=bool(self._cfg_str("pixiv_refresh_token", "")),
         )
 
     def runtime_options(self) -> RuntimeOptions:

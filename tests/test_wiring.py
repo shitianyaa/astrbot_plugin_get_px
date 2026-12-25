@@ -336,7 +336,8 @@ async def test_option_readers_expose_typed_snapshots_without_raw_token(
 
     render_opts = plugin.checkin_render_options()
     assert render_opts.background_mode == "pixiv_daily"
-    assert render_opts.pixiv_token_configured is True
+    assert not hasattr(render_opts, "pixiv_token_configured")
+    assert "secret-token-value" not in repr(render_opts)
 
     runtime_opts = plugin.runtime_options()
     assert runtime_opts.rate_limit_seconds == 0

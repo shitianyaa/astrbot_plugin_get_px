@@ -714,6 +714,8 @@ async def test_cache_stats_and_clear_safe_scope(client, plugin, tmp_path):
     card = plugin.checkin_cache.root / "2026-07-20" / ("a" * 64 + ".jpg")
     card.parent.mkdir()
     card.write_bytes(b"card")
+    background = card.with_suffix(".bg")
+    background.write_bytes(b"background")
     temp = tmp_path / "temp"
     temp.mkdir()
     old, active, other = [temp / name for name in ("get_px_old.jpg", "get_px_active.jpg", "other.jpg")]
@@ -721,11 +723,12 @@ async def test_cache_stats_and_clear_safe_scope(client, plugin, tmp_path):
         path.write_bytes(b"image")
     os.utime(old, (1, 1))
     stats = await ok(client.get("/cache-storage"))
-    assert stats["card_cache_bytes"] == 4 and stats["temp_download_bytes"] == 10
-    assert stats["total_count"] == 3
+    assert stats["card_cache_bytes"] == 14 and stats["temp_download_bytes"] == 10
+    assert stats["card_cache_count"] == 2 and stats["total_count"] == 4
     clear = await ok(client.post("/cache-storage/clear"))
-    assert clear["deleted_files"] == 2 and clear["skipped_active"] == 1
-    assert not old.exists() and not card.exists()
+    assert clear["deleted_files"] == 3 and clear["skipped_active"] == 1
+    assert clear["freed_bytes"] == 19
+    assert not old.exists() and not card.exists() and not background.exists()
     assert active.exists() and other.exists()
     assert (await ok(client.get("/cache-storage")))["total_count"] == 1
 

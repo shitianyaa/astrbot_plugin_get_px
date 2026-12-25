@@ -179,7 +179,7 @@ class CardBackground:
     illust: dict[str, Any] | None = None
     quality: str = ""
     file_size: int = 0
-    # 付费刷新在扣费前验证，渲染时复用，避免再次读取和压缩。
+    # 在线图复用内联结果。命中本地缓存时仅有 data_url，不持有临时文件。
     data_url: str | None = field(default=None, repr=False, compare=False)
 
     @property
@@ -208,6 +208,7 @@ class CheckinTheme:
     kicker: str = ""
     seal: str = ""
     placeholder_title: str = ""
+    aliases: tuple[str, ...] = ()
 
     @property
     def template_version(self) -> str:
@@ -231,26 +232,34 @@ CHECKIN_THEMES: dict[str, CheckinTheme] = {
     "blue": CheckinTheme(
         theme_id="blue",
         code="01",
-        name="浅蓝",
-        version=1,
-        description="浅蓝主题",
+        name="蓝晒",
+        version=2,
+        description="钴蓝平面与利萨如曲线印记主题",
         price=1500,
+        kicker="蓝晒印记 · 每日签到",
+        seal="蓝晒",
+        placeholder_title="蓝晒未干",
+        aliases=("浅蓝",),
     ),
     "red": CheckinTheme(
         theme_id="red",
         code="02",
         name="红黑",
-        version=1,
-        description="红黑主题",
+        version=2,
+        description="高对比红黑斜切视觉主题",
         price=1500,
     ),
     "yellow": CheckinTheme(
         theme_id="yellow",
         code="03",
-        name="黄黑",
-        version=1,
-        description="黄黑主题",
+        name="墨鲤",
+        version=2,
+        description="宣纸水墨双鲤与手绘水波主题",
         price=1500,
+        kicker="墨鲤双游 · 水墨签到",
+        seal="双鲤",
+        placeholder_title="双鲤未惊",
+        aliases=("黄黑", "双鲤"),
     ),
     "spring": CheckinTheme(
         theme_id="spring",
@@ -309,7 +318,7 @@ def resolve_checkin_theme(value: object) -> CheckinTheme | None:
     if normalized.isdigit():
         normalized = normalized.zfill(2)
     for theme in CHECKIN_THEMES.values():
-        if normalized == theme.code or raw == theme.name:
+        if normalized == theme.code or raw == theme.name or raw in theme.aliases:
             return theme
     return None
 

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import replace
 from pathlib import Path
 import uuid
 
@@ -9,18 +8,20 @@ from astrbot.api import logger
 from astrbot.api.all import Image, Plain
 from astrbot.api.event import AstrMessageEvent
 
+from ..async_utils import finish_on_cancel
 from ..pixiv.delivery import DeliveryNotSubmitted, DeliveryStatus, send_once
 from ..pixiv.downloader import cleanup
 from .application import (
     CheckinQueryService,
     CheckinService,
     build_checkin_shop_items as build_checkin_shop_items,  # 保留原目录构建入口
+    cache_online_background,
     checkin_enabled_for_event,
     exclude_checkin_message,
     read_checkin_options,
 )
 from .background import read_safety_policy, resolve_dep
-from .card import CheckinRenderer, _file_to_data_url
+from .card import BackgroundEncodingError, CheckinRenderer, inline_online_background
 from .models import (
     CardBackground,
     DEFAULT_CHECKIN_THEME_ID,
@@ -270,27 +271,37 @@ class CheckinShopService:
                 or background.illust_id == record.background_illust_id
             ):
                 return "暂时没有找到新的合适背景，本次不扣金币"
-            data_url = await asyncio.to_thread(_file_to_data_url, background.image_path)
-            if not data_url:
+            try:
+                background = await inline_online_background(background)
+            except BackgroundEncodingError:
                 logger.warning(
                     f"{LOG_PREFIX} 更新签到背景被拒绝: reason=background_encoding_failed"
                 )
                 return "新背景无法处理，本次不扣金币，请稍后重试"
-            background = replace(background, data_url=data_url)
-            purchase = await store.purchase_background_refresh(
-                user_id=user_id,
-                cost=cost,
-                mode=background.mode,
-                source=background.source,
-                illust_id=background.illust_id,
-                title=background.title,
-                author=background.author,
-                quality=background.quality,
-            )
+            try:
+                purchase = await store.purchase_background_refresh(
+                    user_id=user_id,
+                    cost=cost,
+                    mode=background.mode,
+                    source=background.source,
+                    illust_id=background.illust_id,
+                    title=background.title,
+                    author=background.author,
+                    quality=background.quality,
+                )
+            except asyncio.CancelledError:
+                # SQLite 工作线程可能已提交。只认已落库的新作品，不重试扣费或发送。
+                await finish_on_cancel(
+                    self.cache_cancelled_refresh(
+                        store, cache, record, safety_identity, background
+                    )
+                )
+                raise
             if not purchase.success or purchase.record is None:
                 return purchase.message
 
             record = purchase.record
+            await cache_online_background(cache, record, safety_identity, background)
             profile = purchase.profile
             record = await self.checkin_service.refresh_hitokoto(event, record)
             bot_name = opts.bot_name or "neko"
@@ -379,3 +390,19 @@ class CheckinShopService:
                 and background.mode == "pixiv_daily"
             ):
                 cleanup(background.image_path)
+
+    @staticmethod
+    async def cache_cancelled_refresh(store, cache, original, safety_identity, background):
+        try:
+            saved = await store.get_today_record(original.user_id)
+            if (
+                saved is not None
+                and saved.date_key == original.date_key
+                and saved.background_illust_id == background.illust_id
+                and saved.background_mode == "pixiv_daily"
+            ):
+                await cache_online_background(cache, saved, safety_identity, background)
+        except Exception as exc:
+            logger.warning(
+                f"{LOG_PREFIX} 取消刷新后核对背景失败: error_type={type(exc).__name__}"
+            )

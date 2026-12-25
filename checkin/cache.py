@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections import Counter
 from dataclasses import asdict, is_dataclass
 from datetime import date, datetime, timedelta
 import hashlib
 import inspect
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -20,19 +22,22 @@ from astrbot.api import logger
 from PIL import Image
 
 from ..async_utils import run_locked_io
-from .models import CardBackground
+from .models import CardBackground, CheckinRecord
 
 
 LOG_PREFIX = "[GetPx]"
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 _CACHE_KEY_PATTERN = re.compile(r"[0-9a-f]{64}")
 _DEFAULT_EXPECTED_SIZE = (960, 540)
+# 缓存与签到卡共用内联预算，磁盘只存编码前的图片字节。
+CARD_ARTWORK_MAX_EDGE = 1920
+CARD_ARTWORK_MAX_BYTES = 1_500_000
 
 Renderer = Callable[[], str | Path | Awaitable[str | Path]]
 
 
 class CheckinCardCache:
-    """One-day derived JPEG cache for rendered check-in cards."""
+    """按北京时间日期保存成卡、在线背景与跨群背景摘要。"""
 
     def __init__(self, root: Path, retention_days: int = 1):
         if retention_days < 1:
@@ -145,16 +150,36 @@ class CheckinCardCache:
         finally:
             self._end_store(date_key, key)
 
-    def get_background(self, date_key: str, key: str) -> CardBackground | None:
+    def background_key(
+        self, record: CheckinRecord, safety_identity: dict,
+        background: CardBackground | None = None,
+    ) -> str:
+        """摘要跟随数据库原作品，图片跟随实际选中页。两者均独立于主题和输出画质。"""
+        return self.cache_key(
+            date_key=record.date_key,
+            user_id=record.user_id,
+            template_version="daily-background:1",
+            view_model={
+                "illust_id": background.illust_id if background else record.background_illust_id,
+                "quality": background.quality if background else record.background_quality,
+                "source": background.source if background else record.background_source,
+                "policy": safety_identity,
+            },
+        )
+
+    def get_background(self, record: CheckinRecord, safety_identity: dict) -> CardBackground | None:
         """Read the background summary for a daily safety variant."""
-        path = _inside(self._cache_path(date_key, key).with_suffix(".json"), self.root)
         try:
+            key = self.background_key(record, safety_identity)
+            path = self._cache_path(record.date_key, key, ".json")
             data = json.loads(path.read_text(encoding="utf-8"))
             fields = ("mode", "source", "illust_id", "title", "author", "quality")
             if not isinstance(data, dict) or set(data) != set(fields):
                 raise ValueError("invalid background summary")
             if any(not isinstance(data[field], str) for field in fields):
                 raise ValueError("invalid background field")
+            if data["mode"] != "pixiv_daily" or not data["illust_id"]:
+                raise ValueError("invalid online background")
             return CardBackground(**data)
         except FileNotFoundError:
             return None
@@ -164,35 +189,77 @@ class CheckinCardCache:
             )
             return None
 
+    def get_background_image(
+        self, record: CheckinRecord, safety_identity: dict, background: CardBackground
+    ) -> str | None:
+        """只交付已验证的内联内容，缓存路径不会进入临时文件清理流程。"""
+        self.cleanup_expired()
+        try:
+            key = self.background_key(record, safety_identity, background)
+            path = self._cache_path(record.date_key, key, ".bg")
+            with path.open("rb") as stream:
+                payload = stream.read(CARD_ARTWORK_MAX_BYTES + 1)
+            if len(payload) > CARD_ARTWORK_MAX_BYTES:
+                raise ValueError("oversized background")
+            with Image.open(BytesIO(payload)) as image:
+                mime = Image.MIME.get(image.format, "")
+                if not mime.startswith("image/") or max(image.size) > CARD_ARTWORK_MAX_EDGE:
+                    raise ValueError("invalid background")
+                image.load()
+            return f"data:{mime};base64,{base64.b64encode(payload).decode('ascii')}"
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+            logger.warning(
+                f"{LOG_PREFIX} 签到背景图片缓存不可用: error_type={type(exc).__name__}"
+            )
+            return None
+
     def store_background(
-        self, date_key: str, key: str, background: CardBackground
+        self, record: CheckinRecord, safety_identity: dict, background: CardBackground
     ) -> None:
-        """Atomically publish only the caption fields, never source paths or metadata."""
-        path = _inside(self._cache_path(date_key, key).with_suffix(".json"), self.root)
+        """先原子发布已内联的图片，再发布摘要，不保存路径、下载地址或完整作品元数据。"""
+        if background.mode != "pixiv_daily" or not background.illust_id or not background.data_url:
+            return
+        payload = base64.b64decode(background.data_url.partition(",")[2], validate=True)
+        if not 0 < len(payload) <= CARD_ARTWORK_MAX_BYTES:
+            raise ValueError("invalid background byte count")
+        date_key = record.date_key
+        key = self.background_key(record, safety_identity)
+        image_key = self.background_key(record, safety_identity, background)
+        image_path = self._cache_path(date_key, image_key, ".bg")
+        summary_path = self._cache_path(date_key, key, ".json")
         data = {
             field: getattr(background, field)
             for field in ("mode", "source", "illust_id", "title", "author", "quality")
         }
-        temporary = None
+        keys = {key, image_key}
         with self._active_store_lock:
-            self._active_store_dates.setdefault(date_key, Counter())[key] += 1
+            self._active_store_dates.setdefault(date_key, Counter()).update(keys)
+        try:
+            self._publish_bytes(image_path, payload)
+            self._publish_bytes(summary_path, json.dumps(data, ensure_ascii=False).encode("utf-8"))
+        finally:
+            for active_key in keys:
+                self._end_store(date_key, active_key)
+
+    @staticmethod
+    def _publish_bytes(path: Path, payload: bytes) -> None:
+        temporary = None
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=path.parent,
-                prefix=f".{key}.", suffix=".tmp", delete=False,
+                mode="wb", dir=path.parent,
+                prefix=f".{path.stem}.", suffix=".tmp", delete=False,
             ) as stream:
                 temporary = Path(stream.name)
-                json.dump(data, stream, ensure_ascii=False)
+                stream.write(payload)
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, path)
         finally:
-            try:
-                if temporary is not None:
-                    temporary.unlink(missing_ok=True)
-            finally:
-                self._end_store(date_key, key)
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     def cleanup_expired(
         self,
@@ -308,9 +375,9 @@ class CheckinCardCache:
                         continue
                     active = self._active_store_dates.get(directory.name, {})
                     for path in directory.iterdir():
-                        if path.suffix not in {".jpg", ".json", ".tmp"}:
+                        if path.suffix not in {".jpg", ".json", ".bg", ".tmp"}:
                             continue
-                        # JPEG 与摘要共用键，临时文件名为 .<key>.<随机串>.tmp。
+                        # 成卡、摘要和背景分别按键保护，临时文件名为 .<key>.<随机串>.tmp。
                         key = path.name.lstrip(".").partition(".")[0]
                         if key in active:
                             skipped += 1
@@ -346,15 +413,15 @@ class CheckinCardCache:
             if not active:
                 del self._active_store_dates[date_key]
 
-    def _cache_path(self, date_key: str, key: str) -> Path:
+    def _cache_path(self, date_key: str, key: str, suffix: str = ".jpg") -> Path:
         normalized_date = _validated_date_key(date_key)
         normalized_key = str(key or "")
         if _CACHE_KEY_PATTERN.fullmatch(normalized_key) is None:
             raise ValueError("cache key must be a lowercase SHA-256 digest")
-        return _inside(
-            self.root / normalized_date / f"{normalized_key}.jpg",
-            self.root,
-        )
+        path = self.root / normalized_date / f"{normalized_key}{suffix}"
+        if _inside(path, self.root) != path:
+            raise ValueError("cache path must not be redirected")
+        return path
 
     @staticmethod
     def _store_sync(

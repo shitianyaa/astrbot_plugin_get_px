@@ -14,17 +14,17 @@ from typing import Any, Iterable
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
 
+from ..async_utils import run_locked_io
 from ..pixiv.downloader import cleanup
 from .background import (
     CheckinBackgroundService,
     _checkin_background_mode_label,
     checkin_background_from_record,
     read_checkin_render_options,
-    read_safety_policy,
     record_checkin_render_tier,
     resolve_dep,
 )
-from .cache import is_valid_card_jpeg
+from .cache import CARD_ARTWORK_MAX_BYTES, CARD_ARTWORK_MAX_EDGE, is_valid_card_jpeg
 from .calendar import (
     CHECKIN_CALENDAR_HEIGHT,
     CHECKIN_CALENDAR_WIDTH,
@@ -68,10 +68,7 @@ _SEASON_ART_MARKER = "<!--__CHECKIN_CARD_ARTWORK__-->"
 # 背景图以 base64 内联进模板后整体 POST 给 T2I 端点；原图过大时请求体可达
 # 10MB 以上，远端网关会直接 504，签到卡随后因拿不到 JPEG 而全部降档失败。
 # 因此超过阈值（边长或字节数）的艺术图先等比压缩再内联。
-# 卡片与日历的输出分辨率不同，调用方各自传入 max_edge。
-_DATA_URL_MAX_EDGE = 1920
-# 输入直传与重编码输出共用 1.5MB 背景预算，base64 部分最多约 2MB；非网关上限。
-_DATA_URL_MAX_SOURCE_BYTES = 1_500_000
+# 卡片与日历各自传入 max_edge，内联预算与背景缓存一致。
 _DATA_URL_JPEG_QUALITY = 88
 # 解码前的像素预算：超过后放弃该背景（回退占位图），避免原图解码撑爆内存。
 _DATA_URL_MAX_PIXELS = 40_000_000
@@ -81,27 +78,30 @@ _DATA_URL_MAX_PIXELS = 40_000_000
 def get_checkin_card_template(theme_id: str = DEFAULT_CHECKIN_THEME_ID) -> str:
     theme = get_checkin_theme(theme_id)
     template_dir = theme.template_dir(_PLUGIN_ROOT)
-    shared_html_path = _SEASON_SHARED_DIR / "index.html"
-    shared_css_path = _SEASON_SHARED_DIR / "layout.css"
-    artwork_path = template_dir / "artwork.svg"
-    if shared_html_path.is_file() and shared_css_path.is_file() and artwork_path.is_file():
+    custom_html_path = template_dir / "index.html"
+    if custom_html_path.is_file():
+        html = custom_html_path.read_text(encoding="utf-8")
+        css = (template_dir / "style.css").read_text(encoding="utf-8")
+    else:
+        shared_html_path = _SEASON_SHARED_DIR / "index.html"
+        shared_css_path = _SEASON_SHARED_DIR / "layout.css"
         html = shared_html_path.read_text(encoding="utf-8")
         if _SEASON_ART_MARKER not in html:
             raise RuntimeError(
                 f"check-in card theme {theme.theme_id} is missing its artwork marker"
             )
-        html = html.replace(
-            _SEASON_ART_MARKER,
-            artwork_path.read_text(encoding="utf-8").strip(),
+        artwork_path = template_dir / "artwork.svg"
+        artwork_markup = (
+            artwork_path.read_text(encoding="utf-8").strip()
+            if artwork_path.is_file()
+            else ""
         )
+        html = html.replace(_SEASON_ART_MARKER, artwork_markup)
         css = (
             shared_css_path.read_text(encoding="utf-8")
             + "\n\n"
             + (template_dir / "style.css").read_text(encoding="utf-8")
         )
-    else:
-        html = (template_dir / "index.html").read_text(encoding="utf-8")
-        css = (template_dir / "style.css").read_text(encoding="utf-8")
     if _CSS_MARKER not in html:
         raise RuntimeError(
             f"check-in card theme {theme.theme_id} is missing its CSS marker"
@@ -245,7 +245,7 @@ def build_checkin_card_view_model(
     user_title: str = "",
     content: CheckinContent | None = None,
 ) -> CheckinCardViewModel:
-    background = background or _CardBackground()
+    background = background or checkin_background_from_record(record)
     event_label = content.event_label if content else record.event_label
     greeting = content.greeting if content else record.greeting
     secondary_note = content.secondary_note if content else record.secondary_note
@@ -271,9 +271,10 @@ def build_checkin_card_view_model(
     if background.image_path and not artwork_url:
         raise BackgroundEncodingError("selected background could not be encoded")
     placeholder = background.mode == "fallback"
-    artwork_title = "" if placeholder else background.title or record.background_title
-    artwork_author = "" if placeholder else background.author or record.background_author
-    artwork_id = "" if placeholder else background.illust_id or record.background_illust_id
+    # 重选后即使缺少署名也不能混入原群作品的信息。
+    artwork_title = "" if placeholder else background.title
+    artwork_author = "" if placeholder else background.author
+    artwork_id = "" if placeholder else background.illust_id
 
     return CheckinCardViewModel(
         date_label=_date_label(record.date_key),
@@ -377,7 +378,15 @@ def _artwork_credit(view_model: CheckinCardViewModel) -> str:
     return f"今日作品：{title}{author}{pixiv}"
 
 
-def _file_to_data_url(path: str, *, max_edge: int = _DATA_URL_MAX_EDGE) -> str:
+async def inline_online_background(background: _CardBackground) -> _CardBackground:
+    """首次签到与刷新只编码一次，供渲染和缓存共同使用。"""
+    data_url = await run_locked_io(_file_to_data_url, background.image_path)
+    if not data_url:
+        raise BackgroundEncodingError("selected background could not be encoded")
+    return replace(background, data_url=data_url)
+
+
+def _file_to_data_url(path: str, *, max_edge: int = CARD_ARTWORK_MAX_EDGE) -> str:
     """验证背景并限制内联体积；处理失败时返回空背景。"""
     if not path:
         return ""
@@ -397,7 +406,7 @@ def _file_to_data_url(path: str, *, max_edge: int = _DATA_URL_MAX_EDGE) -> str:
                 return ""
             img.verify()
         if (
-            len(source_bytes) <= _DATA_URL_MAX_SOURCE_BYTES
+            len(source_bytes) <= CARD_ARTWORK_MAX_BYTES
             and max(width, height) <= max_edge
         ):
             data = base64.b64encode(source_bytes).decode("ascii")
@@ -455,7 +464,7 @@ def _artwork_to_srgb(img, keeps_alpha: bool):
 
 
 def _compress_artwork_for_card(
-    source_bytes: bytes, *, max_edge: int = _DATA_URL_MAX_EDGE
+    source_bytes: bytes, *, max_edge: int = CARD_ARTWORK_MAX_EDGE
 ) -> tuple[str, int]:
     """按目标边长和字节预算重编码背景，保留透明度、方向和 ICC 颜色。"""
     from io import BytesIO
@@ -489,15 +498,15 @@ def _compress_artwork_for_card(
                     optimize=True,
                 )
             payload = buffer.getvalue()
-            if len(payload) <= _DATA_URL_MAX_SOURCE_BYTES:
+            if len(payload) <= CARD_ARTWORK_MAX_BYTES:
                 break
             if prepared.size == (1, 1):
                 raise ValueError("artwork cannot fit inline byte budget")
-            scale = (_DATA_URL_MAX_SOURCE_BYTES / len(payload)) ** 0.5
+            scale = (CARD_ARTWORK_MAX_BYTES / len(payload)) ** 0.5
             next_size = tuple(max(1, int(edge * scale)) for edge in prepared.size)
             logger.debug(
                 f"{LOG_PREFIX} 签到背景图片超过编码预算，继续缩小: "
-                f"encoded_bytes={len(payload)} byte_budget={_DATA_URL_MAX_SOURCE_BYTES} "
+                f"encoded_bytes={len(payload)} byte_budget={CARD_ARTWORK_MAX_BYTES} "
                 f"target_width={next_size[0]} target_height={next_size[1]}"
             )
             prepared = prepared.resize(next_size, PILImage.LANCZOS)
@@ -1007,8 +1016,12 @@ class CheckinRenderer:
     async def record_background(self, event: AstrMessageEvent, background: _CardBackground | None, *, owner: str = "") -> None:
         await self._backgrounds.record_background(event, background, owner=owner)
 
-    async def restore_background(self, event: AstrMessageEvent, record: CheckinRecord, *, policy=None) -> _CardBackground:
-        return await self._backgrounds.restore_background(event, record, policy=policy)
+    async def restore_background(
+        self, event: AstrMessageEvent, record: CheckinRecord, *, policy=None, saved=None
+    ) -> _CardBackground:
+        return await self._backgrounds.restore_background(
+            event, record, policy=policy, saved=saved
+        )
 
     async def prepare_background(
         self,
