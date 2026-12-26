@@ -76,6 +76,10 @@ def image_summary(result) -> dict:
         summary["guidance"] += (
             "本任务未提交图片，可在原需求内调整条件或重试；遵守本消息总预算。"
         )
+    elif getattr(result, "rejection_reason", ""):
+        summary["guidance"] += (
+            "本任务因计费预检未通过而停止，不要重试、拆单或代为签到；如实向用户说明原因。"
+        )
     else:
         summary["guidance"] += "不要重试已提交或送达待确认的任务。"
     return summary
@@ -372,6 +376,7 @@ class ImageToolService:
                 not any(n for status, n in outcome.delivery.items() if status != "failed")
                 and outcome.settlement == "not_required"
                 and not outcome.interrupted
+                and not outcome.rejection_reason
             )
         finally:
             outcome.running = False

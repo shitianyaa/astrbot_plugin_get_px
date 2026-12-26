@@ -98,6 +98,7 @@ class ChargeSession:
     effective_count: int
     balance_limited: bool = False
     rejection_message: str = ""
+    rejection_reason: str = ""
     _wallet: WalletProtocol | None = None
     _owner: str = ""
     _fallback_users: set[str] | None = None
@@ -206,14 +207,19 @@ class CoinBillingService:
         if not charge.charging:
             return ChargeSession(False, user_id, 0, requested_count)
 
-        def reject(message: str) -> ChargeSession:
+        def reject(message: str, reason: str) -> ChargeSession:
             return ChargeSession(
-                True, user_id, charge.unit_cost, 0, rejection_message=message
+                True,
+                user_id,
+                charge.unit_cost,
+                0,
+                rejection_message=message,
+                rejection_reason=reason,
             )
 
         wallet = charge.wallet
         if not user_id.strip() or wallet is None or requested_count < 1:
-            return reject("发图计费服务暂不可用，本次未执行。")
+            return reject("发图计费服务暂不可用，本次未执行。", "billing_unavailable")
 
         try:
             if isinstance(wallet, ReservableWallet):
@@ -233,10 +239,13 @@ class CoinBillingService:
                 if hold.status == "busy":
                     raise QueryError("busy", hold.message)
                 if hold.status != "acquired":
-                    return reject(hold.message or "无法预留取图金币，本次未执行。")
+                    return reject(
+                        hold.message or "无法预留取图金币，本次未执行。",
+                        hold.status or "hold_rejected",
+                    )
                 if not hold.owner or not 0 < hold.reserved_count <= requested_count:
                     await discard(hold)
-                    return reject("取图预留结果无效，本次未执行。")
+                    return reject("取图预留结果无效，本次未执行。", "invalid_hold")
                 return ChargeSession(
                     True, user_id, charge.unit_cost, hold.reserved_count,
                     balance_limited=hold.reserved_count < requested_count,
@@ -247,7 +256,7 @@ class CoinBillingService:
             if any(hasattr(wallet, name) for name in (
                 "acquire_image_hold", "settle_image_hold", "release_image_hold"
             )) or not callable(getattr(wallet, "spend_coins", None)):
-                return reject("发图计费服务暂不可用，本次未执行。")
+                return reject("发图计费服务暂不可用，本次未执行。", "billing_unavailable")
             if user_id in self._fallback_active_users:
                 raise QueryError("busy", "当前已有一笔收费取图正在执行，请稍后另发消息再试。")
             self._fallback_active_users.add(user_id)
@@ -258,9 +267,12 @@ class CoinBillingService:
                 effective = min(requested_count, balance // charge.unit_cost)
                 if not allow_partial and effective < requested_count:
                     needed = charge.unit_cost * requested_count
-                    return reject(f"金币不足，需要 {needed}，当前只有 {balance}。")
+                    return reject(
+                        f"金币不足，需要 {needed}，当前只有 {balance}。",
+                        "insufficient",
+                    )
                 if effective <= 0:
-                    return reject("现在的金币不够取图，签到后再来吧。")
+                    return reject("现在的金币不够取图，签到后再来吧。", "insufficient")
                 accepted = True
                 return ChargeSession(
                     True, user_id, charge.unit_cost, effective,
@@ -276,4 +288,4 @@ class CoinBillingService:
             logger.warning(
                 f"{LOG_PREFIX} 取图余额预检失败，请求已拒绝: error_type={type(exc).__name__}"
             )
-            return reject("暂时无法确认可用余额，这次先不取图。")
+            return reject("暂时无法确认可用余额，这次先不取图。", "balance_read_failed")

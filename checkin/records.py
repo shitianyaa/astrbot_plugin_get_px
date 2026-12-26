@@ -568,7 +568,7 @@ def purchase_background_refresh(
         row_to_profile(fetch_user_row(conn, user_id)),
         row_to_record(fetch_record_row(conn, date_key, user_id)),
         cost,
-        f"背景已更新，消耗 {cost} 金币。",
+        f"背景已更新，消耗 {cost} 金币，当前余额 {remaining}。",
     )
 
 

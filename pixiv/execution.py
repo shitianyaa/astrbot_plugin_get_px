@@ -46,6 +46,7 @@ class SearchResult:
     downloaded_count: int = 0
     delivery: dict[str, int] = field(default_factory=dict)
     settlement: str = "not_required"
+    rejection_reason: str = ""
     message: str = ""
     notice: str = ""
     interrupted: bool = False
@@ -233,6 +234,9 @@ class SearchExecution:
             )
             self.charge_session = session
             if not session.allowed:
+                self.count = 0
+                self.result.count = 0
+                self.result.rejection_reason = session.rejection_reason
                 self.result.message = session.rejection_message
                 return False
             if session.balance_limited:

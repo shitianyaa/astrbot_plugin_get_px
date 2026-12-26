@@ -444,6 +444,7 @@ async def test_paid_refresh_is_atomic_with_daily_record(store):
     purchase = await store.purchase_background_refresh(**details)
     assert purchase.success and purchase.record == await store.get_today_record("10001")
     assert purchase.profile.coins == checked.profile.coins - 10
+    assert f"当前余额 {purchase.profile.coins}" in purchase.message
     assert purchase.record.total_coins_after == checked.record.total_coins_after
     assert purchase.record.background_illust_id == "445566"
 

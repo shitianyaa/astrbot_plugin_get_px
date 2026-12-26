@@ -194,7 +194,7 @@ async def test_unknown_settlement_does_not_retry_or_leak_budget(
 
 @pytest.mark.asyncio
 async def test_affordable_count_and_notice_are_not_replayed(
-    plugin, service, tool_context, store, sender
+    plugin, service, tool_context, store, sender, event_factory
 ):
     await store.spend_coins(user_id="10001", cost=55)
     result = await service.image(tool_context, {"count": 3})
@@ -205,6 +205,21 @@ async def test_affordable_count_and_notice_are_not_replayed(
     assert result["settlement"] == "completed" and sender.await_count == 2
     assert (await store.find_profile("10001")).coins == 5
     tool_context.context.event.send.assert_not_awaited()
+
+    # 余额不足与读库失败均不鼓励模型重试或代签，同消息重复调用直接复用拒绝结果。
+    low_ctx = type(tool_context)(
+        context=type(tool_context.context)(event=event_factory()),
+        tool_call_timeout=tool_context.tool_call_timeout,
+    )
+    denied = await service.image(low_ctx, {"tag": "cat", "count": 1})
+    assert denied["effective_count"] == 0 and not denied["retry_allowed"]
+    assert "代为签到" in denied["guidance"]
+    assert (await service.image(low_ctx, {"tag": "cat", "count": 1}))["duplicate_call"]
+
+    store.acquire_image_hold = AsyncMock(side_effect=OSError("db down"))
+    failed = await service.image(low_ctx, {"tag": "dog", "count": 1})
+    assert failed["effective_count"] == 0 and not failed["retry_allowed"]
+    assert "代为签到" in failed["guidance"]
 
 
 @pytest.mark.asyncio
@@ -315,8 +330,8 @@ async def test_recent_reply_checks_policy_and_excludes_checkin_messages(
         global_blacklisted_illust_ids=["1"], global_safety_terms=["blocked"]
     )
 
-    async def reply(identity):
-        message = type("Reply", (), {"id": identity, "text": ""})()
+    async def reply(identity, text=""):
+        message = type("Reply", (), {"id": identity, "text": text})()
         tool_context.context.event = event_factory(message=[message])
         return await service.query(tool_context, "artworks", {"mode": "recent"})
 
@@ -325,6 +340,11 @@ async def test_recent_reply_checks_policy_and_excludes_checkin_messages(
     assert [item["id"] for item in result["artworks"]] == ["3"]
     for identity in ("card", "unrelated"):
         assert (await reply(identity))["status"] == "empty"
+
+    uncached = await reply("old", "🎨 作品12 (ID: 12)")
+    assert uncached["matched_by"] == "reply_text_id"
+    artwork, = uncached["artworks"]
+    assert artwork["id"] == "12" and artwork["author"]["name"] == "Alice"
 
 
 @pytest.mark.asyncio
