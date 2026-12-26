@@ -84,7 +84,7 @@ WEB_INTERNAL_ERROR_MESSAGE = "服务内部错误，请稍后重试"
 
 CHECKIN_REGEX_PATTERN = r"^(?!/)签到$"
 CHECKIN_HELP_IMAGE = (
-    Path(__file__).resolve().parent / "assets" / "checkin_help_v4.1.png"
+    Path(__file__).resolve().parent / "assets" / "checkin_help.png"
 )
 
 

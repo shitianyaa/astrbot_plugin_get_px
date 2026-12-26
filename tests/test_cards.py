@@ -114,11 +114,11 @@ def test_theme_aliases_and_shared_template_layout(monkeypatch, tmp_path):
 
 
 def test_help_asset_decodes():
-    path = ROOT / "assets/checkin_help_v4.1.png"
+    path = ROOT / "assets/checkin_help.png"
     assert path.is_file()
     with Image.open(path) as image:
         image.load()
-        assert image.format == "PNG" and image.width == 1440 and image.mode == "RGB"
+        assert image.format == "PNG" and image.width == 1120 and image.mode == "RGB"
 
 
 @pytest.mark.asyncio

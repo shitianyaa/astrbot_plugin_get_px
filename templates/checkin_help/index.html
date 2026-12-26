@@ -19,177 +19,197 @@
       </div>
     </header>
 
-    <div class="legend">深色代码条表示实际指令；<code>&lt;...&gt;</code> 为必填参数，<code>[...]</code> 为可选参数</div>
+    <div class="legend">
+      <span>画境拾珍 · 签到与金币功能速查</span>
+      <span>代码条为实际指令；<code>&lt;...&gt;</code> 必填，<code>[...]</code> 可选</span>
+    </div>
 
-    <section class="grid">
-      <article class="panel personal">
-        <div class="panel-head">
-          <span class="sigil">MY</span>
-          <h2>个人 <small>PERSONAL</small></h2>
-        </div>
-        <div class="item">
-          <div class="item-title">状态</div>
-          <div class="commands"><span class="cmd">/签到状态</span></div>
-        </div>
-        <div class="item">
-          <div class="item-title">成就</div>
-          <div class="commands"><span class="cmd">/签到成就</span></div>
-        </div>
-        <div class="item">
-          <div class="item-title">生日</div>
-          <div class="commands">
-            <span class="cmd">/签到生日 查看</span>
-            <span class="cmd">/签到生日 设置 &lt;MM-DD&gt;</span>
-            <span class="cmd">/签到生日 清除</span>
-            <span class="note">签到当天为生日时卡片显示生日标签；未手动设置时自动从 QQ 资料获取</span>
-          </div>
-        </div>
-        <div class="item">
-          <div class="item-title">称号</div>
-          <div class="commands">
-            <span class="cmd">/签到称号 查看</span>
-            <span class="cmd">/签到称号 佩戴 &lt;ID或名称&gt;</span>
-            <span class="note">通过签到成就解锁称号，佩戴后显示在签到卡片上</span>
-          </div>
-        </div>
-      </article>
-
-      <article class="panel calendar">
-        <div class="panel-head">
-          <span class="sigil">CL</span>
-          <h2>日历与背景 <small>CALENDAR</small></h2>
-        </div>
-        <div class="item">
-          <div class="item-title">签到日历</div>
-          <div class="commands">
-            <span class="cmd">/签到日历 [YYYY-MM]</span>
-            <span class="note">默认当月；仅可查看当前及过去月份，无记录也照常出图</span>
-          </div>
-        </div>
-        <div class="item">
-          <div class="item-title">刷新背景</div>
-          <div class="commands">
-            <span class="cmd">/刷新背景</span>
-            <span class="note">花费金币重抽当天背景；需先完成今日签到，仅在线每日背景模式可用</span>
-          </div>
-        </div>
-      </article>
-
-      <article class="panel ranking">
-        <div class="panel-head">
-          <span class="sigil">RK</span>
-          <h2>排行 <small>RANKING · 仅群聊</small></h2>
-        </div>
-        <div class="item">
-          <div class="item-title">今日</div>
-          <div class="commands">
-            <span class="cmd">/签到排行 今日</span>
-            <span class="note">按当天首次签到时间排序</span>
-          </div>
-        </div>
-        <div class="item">
-          <div class="item-title">月榜</div>
-          <div class="commands">
-            <span class="cmd">/签到排行 月榜</span>
-            <span class="note">按本月累计签到天数排序</span>
-          </div>
-        </div>
-        <div class="item">
-          <div class="item-title">连签</div>
-          <div class="commands">
-            <span class="cmd">/签到排行 连签</span>
-            <span class="note">按当前连续签到天数排序</span>
-          </div>
-        </div>
-        <div class="item">
-          <div class="item-title">累计</div>
-          <div class="commands">
-            <span class="cmd">/签到排行 累计</span>
-            <span class="note">按群内历史累计签到天数排序</span>
-          </div>
-        </div>
-      </article>
-
-      <article class="panel store">
-        <div class="panel-head">
-          <span class="sigil">ST</span>
-          <h2>商店 <small>STORE</small></h2>
-        </div>
-        <div class="item">
-          <div class="item-title">查看商品</div>
-          <div class="commands">
-            <span class="cmd">/签到商店 查看</span>
-            <span class="note">查看当前可购买的道具与价格</span>
-          </div>
-        </div>
-        <div class="item">
-          <div class="item-title">加持</div>
-          <div class="commands">
-            <span class="cmd">/签到商店 加持 &lt;1|3|7&gt;</span>
-            <span class="note">花费金币购买好感度双倍加持，持续指定天数；当天已签到则从次日起算</span>
-          </div>
-        </div>
-      </article>
-
-      <article class="panel theme">
-        <div class="panel-head">
-          <span class="sigil">TH</span>
-          <h2>主题 <small>THEME</small></h2>
-        </div>
-        <div class="item">
-          <div class="item-title">签到主题</div>
-          <div class="commands">
-            <span class="cmd">/签到主题 列表</span>
-            <span class="cmd">/签到主题 查看 &lt;编号&gt;</span>
-            <span class="cmd">/签到主题 购买 &lt;编号&gt;</span>
-            <span class="cmd">/签到主题 切换 &lt;编号&gt;</span>
-            <span class="note">“查看”免费预览不扣金币；“购买”成功后自动切换</span>
-          </div>
-        </div>
-      </article>
-
-      <article class="panel admin">
-        <div class="panel-head">
-          <span class="sigil">AD</span>
-          <h2>管理 <small>ADMIN</small></h2>
-          <span class="admin-badge">仅管理员</span>
-        </div>
-        <div class="item">
-          <div class="item-title">预览签到卡片</div>
-          <div class="commands">
-            <span class="cmd">/签到管理 预览</span>
-            <span class="note">生成真实效果预览，不写入签到数据</span>
-          </div>
-        </div>
-        <div class="item">
-          <div class="item-title">导出签到备份</div>
-          <div class="commands"><span class="cmd">/签到管理 导出</span></div>
-        </div>
-        <div class="item">
-          <div class="item-title">全局事件</div>
-          <div class="commands">
-            <span class="cmd">/签到管理 事件查看</span>
-            <span class="cmd long">/签到管理 事件添加 &lt;年度|单次&gt; &lt;日期&gt; &lt;名称&gt;</span>
-            <span class="cmd">/签到管理 事件删除 &lt;ID&gt;</span>
-            <span class="note">年度日期：MM-DD　单次日期：YYYY-MM-DD</span>
-          </div>
-        </div>
-      </article>
-    </section>
-
-    <footer>
-      <div class="footer-head">
-        <h2>常用写法 / QUICK START</h2>
-        <span>实际前缀由 AstrBot 的 wake_prefix 配置决定</span>
+    <section class="panel qs-panel">
+      <div class="panel-head">
+        <span class="sigil">GO</span>
+        <h2>常用入口 <small>QUICK START</small></h2>
       </div>
       <div class="quick-grid">
-        <div class="quick"><code>签到</code><span>无前缀纯文本签到</span></div>
-        <div class="quick"><code>/签到</code><span>使用命令前缀签到</span></div>
-        <div class="quick"><code>/签到帮助</code><span>发送本张签到指令图</span></div>
-        <div class="quick"><code>/p [标签] [数量]</code><span>搜索或随机发送图片</span></div>
+        <div class="quick">
+          <div class="quick-cmds"><code>签到</code><span class="or">或</span><code>/签到</code></div>
+          <p>无前缀或带前缀每日签到，领奖并生成今日签到卡</p>
+        </div>
+        <div class="quick">
+          <div class="quick-cmds"><code>/签到状态</code></div>
+          <p>查当前实时金币、连签与加持（卡片仅记签到时金币）</p>
+        </div>
+        <div class="quick">
+          <div class="quick-cmds"><code>/p [标签] [数量]</code></div>
+          <p>随机或按标签发图，开签到时按张计费（另含 /pd、/pr）</p>
+        </div>
+        <div class="quick">
+          <div class="quick-cmds"><code>/签到帮助</code></div>
+          <p>随时重新发送本张签到指令总览图</p>
+        </div>
       </div>
-      <div class="prefix">图中斜杠为默认前缀示例；若管理员修改了 wake_prefix，请替换为实际前缀。</div>
-    </footer>
+    </section>
+
+    <section class="columns">
+      <div class="col">
+        <article class="panel personal">
+          <div class="panel-head">
+            <span class="sigil">MY</span>
+            <h2>个人 <small>PERSONAL</small></h2>
+          </div>
+
+          <div class="group">
+            <div class="group-title">状态与成就</div>
+            <div class="cmd-wrap">
+              <span class="cmd">/签到状态</span>
+              <span class="cmd">/签到成就</span>
+            </div>
+            <div class="note">状态查实时金币、好感度与加持；成就查解锁进度</div>
+          </div>
+
+          <div class="group">
+            <div class="group-title">生日</div>
+            <div class="cmd-wrap">
+              <span class="cmd">/签到生日 查看</span>
+              <span class="cmd">/签到生日 设置 &lt;MM-DD&gt;</span>
+              <span class="cmd">/签到生日 清除</span>
+            </div>
+            <div class="note">生日当天卡片显示生日标签；未设置时在支持平台自动从 QQ 资料获取</div>
+          </div>
+
+          <div class="group">
+            <div class="group-title">称号</div>
+            <div class="cmd-wrap">
+              <span class="cmd">/签到称号 查看</span>
+              <span class="cmd">/签到称号 佩戴 &lt;ID或名称&gt;</span>
+            </div>
+            <div class="note">通过签到成就解锁称号，佩戴后显示在签到卡片上</div>
+          </div>
+        </article>
+
+        <article class="panel calendar">
+          <div class="panel-head">
+            <span class="sigil">CL</span>
+            <h2>日历与背景 <small>CALENDAR</small></h2>
+          </div>
+
+          <div class="group">
+            <div class="group-title">签到日历</div>
+            <div class="cmd-wrap">
+              <span class="cmd">/签到日历 [YYYY-MM]</span>
+            </div>
+            <div class="note">默认当月，仅可查当前及过去月份；无记录也出图，不签到不扣费</div>
+          </div>
+
+          <div class="group">
+            <div class="group-title">刷新背景</div>
+            <div class="cmd-wrap">
+              <span class="cmd">/刷新背景</span>
+            </div>
+            <div class="note">花金币重抽当天在线背景；需先完成今日签到，固定背景不可用</div>
+          </div>
+        </article>
+      </div>
+
+      <div class="col">
+        <article class="panel ranking">
+          <div class="panel-head">
+            <span class="sigil">RK</span>
+            <h2>排行 <small>RANKING</small></h2>
+            <span class="head-badge badge-group">仅群聊</span>
+          </div>
+
+          <div class="rank-grid">
+            <div class="rank-card">
+              <span class="cmd">/签到排行 今日</span>
+              <div class="mini-note">按当天首次签到时间</div>
+            </div>
+            <div class="rank-card">
+              <span class="cmd">/签到排行 月榜</span>
+              <div class="mini-note">按本月累计签到天数</div>
+            </div>
+            <div class="rank-card">
+              <span class="cmd">/签到排行 连签</span>
+              <div class="mini-note">按当前连续签到天数</div>
+            </div>
+            <div class="rank-card">
+              <span class="cmd">/签到排行 累计</span>
+              <div class="mini-note">按群内历史累计天数</div>
+            </div>
+          </div>
+        </article>
+
+        <article class="panel store">
+          <div class="panel-head">
+            <span class="sigil">ST</span>
+            <h2>商店 <small>STORE</small></h2>
+          </div>
+
+          <div class="group">
+            <div class="group-title">查看商品</div>
+            <div class="cmd-wrap">
+              <span class="cmd">/签到商店 查看</span>
+            </div>
+            <div class="note">查看当前可购买的道具与最新价格</div>
+          </div>
+
+          <div class="group">
+            <div class="group-title">好感双倍加持</div>
+            <div class="cmd-wrap">
+              <span class="cmd">/签到商店 加持 &lt;1|3|7&gt;</span>
+            </div>
+            <div class="note">翻倍签到好感度（不翻倍金币）；当天已签到则从次日起算</div>
+          </div>
+        </article>
+
+        <article class="panel theme">
+          <div class="panel-head">
+            <span class="sigil">TH</span>
+            <h2>主题 <small>THEME</small></h2>
+          </div>
+
+          <div class="group">
+            <div class="cmd-grid-2">
+              <span class="cmd">/签到主题 列表</span>
+              <span class="cmd">/签到主题 查看 &lt;编号&gt;</span>
+              <span class="cmd">/签到主题 购买 &lt;编号&gt;</span>
+              <span class="cmd">/签到主题 切换 &lt;编号&gt;</span>
+            </div>
+            <div class="note">“查看”免费预览不扣金币；“购买”成功后自动切换，已购主题免费切换</div>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <section class="panel admin">
+      <div class="panel-head">
+        <span class="sigil">AD</span>
+        <h2>管理 <small>ADMIN</small></h2>
+        <span class="head-badge badge-admin">仅管理员</span>
+      </div>
+      <div class="admin-grid">
+        <div class="admin-block">
+          <div class="group-title">预览与导出</div>
+          <div class="cmd-wrap">
+            <span class="cmd">/签到管理 预览</span>
+            <span class="cmd">/签到管理 导出</span>
+          </div>
+          <div class="note">预览不写入数据；导出生成完整签到备份</div>
+        </div>
+        <div class="admin-block">
+          <div class="group-title">全局事件</div>
+          <div class="cmd-wrap">
+            <span class="cmd">/签到管理 事件查看</span>
+            <span class="cmd">/签到管理 事件删除 &lt;ID&gt;</span>
+            <span class="cmd cmd-wide">/签到管理 事件添加 &lt;年度|单次&gt; &lt;日期&gt; &lt;名称&gt;</span>
+          </div>
+          <div class="note">年度日期：MM-DD　单次日期：YYYY-MM-DD</div>
+        </div>
+      </div>
+    </section>
+
+    <div class="foot-prefix">
+      图中 <code>/</code> 为默认前缀示例；若管理员修改了 AstrBot 的 <code>wake_prefix</code>，请替换为实际前缀。
+    </div>
   </main>
 </body>
 </html>
