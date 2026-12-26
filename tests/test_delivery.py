@@ -218,7 +218,10 @@ async def test_command_rejects_entire_order_and_free_search_skips_wallet(
     plugin.client.query_page.assert_not_awaited()
     plugin.config["pixiv_source"]["p_coin_cost"] = 0
     store.acquire_image_hold = AsyncMock(side_effect=AssertionError)
-    result = await search.execute_search(event_factory(), "", "1")
+    event = event_factory()
+    charge = await search.image_charge_for_event(event)
+    assert charge.enabled and not charge.charging
+    result = await search.execute_search(event, "", "1")
     assert result.delivery == {"confirmed": 1} and result.settlement == "not_required"
     store.acquire_image_hold.assert_not_awaited()
 

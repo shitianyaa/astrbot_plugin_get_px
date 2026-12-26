@@ -269,16 +269,18 @@ class PixivSearchService:
     def p_unit_cost(self) -> int:
         return self.search_options().p_coin_cost
 
-    async def image_charge_for_event(self, event: AstrMessageEvent) -> ImageCharge:
-        cost = self.p_unit_cost()
+    async def image_charge_for_event(
+        self, event: AstrMessageEvent, *, unit_cost: int | None = None
+    ) -> ImageCharge:
+        """查询时复用配置快照的单价，发图时重新取价。单价为零仍读取签到开关。"""
+        if unit_cost is None:
+            unit_cost = self.p_unit_cost()
         wallet = self.wallet
-        if cost <= 0:
-            return ImageCharge(0, wallet, enabled=False)
         if self._checkin_enabled_reader is not None:
             enabled, _ = await self._checkin_enabled_reader(event)
         else:
             enabled = False
-        return ImageCharge(cost, wallet, enabled=bool(enabled))
+        return ImageCharge(unit_cost, wallet, enabled=bool(enabled))
 
     def ensure_client_or_error(self, event: AstrMessageEvent) -> bool:
         lolicon = self.lolicon_client

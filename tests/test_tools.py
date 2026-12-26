@@ -163,6 +163,7 @@ async def test_context_reports_book_balance_and_affordability_without_reserving(
         user_id="10001", unit_cost=20, requested_count=3, allow_partial=False
     )
     state = await service.get_context(tool_context, {})
+    assert state["checkin_enabled"] and state["charging"] and state["unit_cost"] == 20
     assert state["balance"] == 100 and state["affordable_count"] == 2
     assert "预留" in state["guidance"] and "繁忙" in state["guidance"]
     busy = await service.image(tool_context, {})
@@ -171,11 +172,32 @@ async def test_context_reports_book_balance_and_affordability_without_reserving(
     assert await store.get_balance_snapshot("10001") == (100, 60)
     await store.release_image_hold(user_id="10001", owner=hold.owner)
     assert (await service.get_context(tool_context, {}))["affordable_count"] == 5
-    plugin.config["checkin_basic"]["checkin_enabled"] = False
+
     store.get_balance_snapshot = AsyncMock(side_effect=AssertionError)
-    free = await service.get_context(tool_context, {})
-    assert not free["charging"] and free["balance"] is free["affordable_count"] is None
+    store.acquire_image_hold = AsyncMock(side_effect=AssertionError)
+
+    async def assert_free(*, checkin_enabled):
+        free = await service.get_context(tool_context, {})
+        assert free["checkin_enabled"] is checkin_enabled
+        assert not free["charging"] and free["unit_cost"] == 0
+        assert free["balance"] is free["affordable_count"] is None
+
+    plugin.config["checkin_basic"]["checkin_enabled"] = False
+    await assert_free(checkin_enabled=False)
+    plugin.config["checkin_basic"]["checkin_enabled"] = True
+    plugin.config["pixiv_source"]["p_coin_cost"] = 0
+    await assert_free(checkin_enabled=True)
+    plugin.config["pixiv_source"]["p_coin_cost"] = 20
+    await plugin.safety_service.save_group(
+        {
+            "name": "关闭签到",
+            "sessions": [tool_context.context.event.unified_msg_origin],
+            "checkin_enabled": False,
+        }
+    )
+    await assert_free(checkin_enabled=False)
     store.get_balance_snapshot.assert_not_awaited()
+    store.acquire_image_hold.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -2,7 +2,7 @@ name: astrbot_plugin_get_px
 display_name: 画境拾珍
 short_desc: 支持 Pixiv/Lolicon、模型取图与特别分组签到
 desc: 从 Lolicon 和 Pixiv 获取插画，支持模型取图、同作者联动与按完整 UMO 特别分组配置 R18、屏蔽词和会话签到。提供可配置的每日签到奖励、群排行、主题商店、签到模型工具与 WebUI 管理中心。
-version: v4.2.0
+version: v4.3.0
 author: Sham1k0
 repo: https://github.com/shitianyaa/astrbot_plugin_get_px
 astrbot_version: ">=4.16"

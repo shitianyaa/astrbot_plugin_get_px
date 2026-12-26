@@ -447,14 +447,15 @@ class ImageToolService:
         normalize_session(event.unified_msg_origin)
         with self._track_call():
             policy = await self.plugin.safety_policy(event)
-            search_opts = self.plugin.search_options()
-            cost = search_opts.p_coin_cost
-            checkin_on, _ = await checkin_enabled_for_event(self.plugin, event)
-            charging = cost > 0 and checkin_on
+            search = self._services().pixiv_search
+            search_opts = search.search_options()
+            charge = await search.image_charge_for_event(
+                event, unit_cost=search_opts.p_coin_cost
+            )
             coins = None
             affordable_count = None
-            if charging:
-                wallet = self.plugin.checkin_store
+            if charge.charging:
+                wallet = charge.wallet
                 if wallet is None:
                     raise ValueError("余额服务暂不可用")
                 snapshot_fn = getattr(wallet, "get_balance_snapshot", None)
@@ -464,7 +465,7 @@ class ImageToolService:
                     profile = await wallet.find_profile(event.get_sender_id())
                     coins = profile.coins if profile is not None else 0
                     held = 0
-                affordable_count = max(0, coins - held) // cost
+                affordable_count = max(0, coins - held) // charge.unit_cost
                 guidance = (
                     "当前已有收费取图，预留金币暂不可用。此时再发起收费取图会提示繁忙。"
                     if held > 0
@@ -479,9 +480,9 @@ class ImageToolService:
             token_configured = search_opts.pixiv_token_configured
             return {
                 "balance": coins,
-                "charging": charging,
-                "checkin_enabled": checkin_on,
-                "unit_cost": cost if charging else 0,
+                "charging": charge.charging,
+                "checkin_enabled": charge.enabled,
+                "unit_cost": charge.unit_cost if charge.charging else 0,
                 "affordable_count": affordable_count,
                 "max_count": search_opts.max_count,
                 "preferred_source": search_opts.preferred_source,
