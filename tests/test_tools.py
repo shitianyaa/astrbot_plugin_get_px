@@ -156,8 +156,67 @@ async def test_distinct_tasks_share_event_limit_and_repeat_is_idempotent(
 
 
 @pytest.mark.asyncio
+async def test_context_reports_book_balance_and_affordability_without_reserving(
+    plugin, service, store, tool_context, sender
+):
+    hold = await store.acquire_image_hold(
+        user_id="10001", unit_cost=20, requested_count=3, allow_partial=False
+    )
+    state = await service.get_context(tool_context, {})
+    assert state["checkin_enabled"] and state["charging"] and state["unit_cost"] == 20
+    assert state["balance"] == 100 and state["affordable_count"] == 2
+    assert "预留" in state["guidance"] and "繁忙" in state["guidance"]
+    busy = await service.image(tool_context, {})
+    assert "正在执行" in busy["message"] and not busy["delivery"]
+    sender.assert_not_awaited()
+    assert await store.get_balance_snapshot("10001") == (100, 60)
+    await store.release_image_hold(user_id="10001", owner=hold.owner)
+    assert (await service.get_context(tool_context, {}))["affordable_count"] == 5
+
+    store.get_balance_snapshot = AsyncMock(side_effect=AssertionError)
+    store.acquire_image_hold = AsyncMock(side_effect=AssertionError)
+
+    async def assert_free(*, checkin_enabled):
+        free = await service.get_context(tool_context, {})
+        assert free["checkin_enabled"] is checkin_enabled
+        assert not free["charging"] and free["unit_cost"] == 0
+        assert free["balance"] is free["affordable_count"] is None
+
+    plugin.config["checkin_basic"]["checkin_enabled"] = False
+    await assert_free(checkin_enabled=False)
+    plugin.config["checkin_basic"]["checkin_enabled"] = True
+    plugin.config["pixiv_source"]["p_coin_cost"] = 0
+    await assert_free(checkin_enabled=True)
+    plugin.config["pixiv_source"]["p_coin_cost"] = 20
+    await plugin.safety_service.save_group(
+        {
+            "name": "关闭签到",
+            "sessions": [tool_context.context.event.unified_msg_origin],
+            "checkin_enabled": False,
+        }
+    )
+    await assert_free(checkin_enabled=False)
+    store.get_balance_snapshot.assert_not_awaited()
+    store.acquire_image_hold.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_unknown_settlement_does_not_retry_or_leak_budget(
+    service, store, tool_context, sender
+):
+    store.settle_image_hold = AsyncMock(side_effect=OSError("unavailable"))
+    result = await service.image(tool_context, {})
+    assert result["settlement"] == "unknown" and not result["retry_allowed"]
+    assert "核对" in result["message"]
+    assert (await service.image(tool_context, {}))["duplicate_call"]
+    sender.assert_awaited_once()
+    store.settle_image_hold.assert_awaited_once()
+    assert await store.get_balance_snapshot("10001") == (100, 0)
+
+
+@pytest.mark.asyncio
 async def test_affordable_count_and_notice_are_not_replayed(
-    plugin, service, tool_context, store, sender
+    plugin, service, tool_context, store, sender, event_factory
 ):
     await store.spend_coins(user_id="10001", cost=55)
     result = await service.image(tool_context, {"count": 3})
@@ -168,6 +227,21 @@ async def test_affordable_count_and_notice_are_not_replayed(
     assert result["settlement"] == "completed" and sender.await_count == 2
     assert (await store.find_profile("10001")).coins == 5
     tool_context.context.event.send.assert_not_awaited()
+
+    # 余额不足与读库失败均不鼓励模型重试或代签，同消息重复调用直接复用拒绝结果。
+    low_ctx = type(tool_context)(
+        context=type(tool_context.context)(event=event_factory()),
+        tool_call_timeout=tool_context.tool_call_timeout,
+    )
+    denied = await service.image(low_ctx, {"tag": "cat", "count": 1})
+    assert denied["effective_count"] == 0 and not denied["retry_allowed"]
+    assert "代为签到" in denied["guidance"]
+    assert (await service.image(low_ctx, {"tag": "cat", "count": 1}))["duplicate_call"]
+
+    store.acquire_image_hold = AsyncMock(side_effect=OSError("db down"))
+    failed = await service.image(low_ctx, {"tag": "dog", "count": 1})
+    assert failed["effective_count"] == 0 and not failed["retry_allowed"]
+    assert "代为签到" in failed["guidance"]
 
 
 @pytest.mark.asyncio
@@ -278,8 +352,8 @@ async def test_recent_reply_checks_policy_and_excludes_checkin_messages(
         global_blacklisted_illust_ids=["1"], global_safety_terms=["blocked"]
     )
 
-    async def reply(identity):
-        message = type("Reply", (), {"id": identity, "text": ""})()
+    async def reply(identity, text=""):
+        message = type("Reply", (), {"id": identity, "text": text})()
         tool_context.context.event = event_factory(message=[message])
         return await service.query(tool_context, "artworks", {"mode": "recent"})
 
@@ -288,6 +362,11 @@ async def test_recent_reply_checks_policy_and_excludes_checkin_messages(
     assert [item["id"] for item in result["artworks"]] == ["3"]
     for identity in ("card", "unrelated"):
         assert (await reply(identity))["status"] == "empty"
+
+    uncached = await reply("old", "🎨 作品12 (ID: 12)")
+    assert uncached["matched_by"] == "reply_text_id"
+    artwork, = uncached["artworks"]
+    assert artwork["id"] == "12" and artwork["author"]["name"] == "Alice"
 
 
 @pytest.mark.asyncio

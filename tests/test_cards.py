@@ -54,6 +54,7 @@ def test_self_contained_css_and_woff2(theme):
         html = get_checkin_calendar_template()
     else:
         html = get_checkin_card_template(theme)
+        assert "签到时金币" in html and "{{ coins_total }}" in html
         assert CHECKIN_THEMES[theme].preview_path(ROOT).is_file()
     assert "<style" in html and "@font-face" in html
     assert not re.search(r"https?://|@import|__CHECKIN_.*?__", html)
@@ -62,6 +63,30 @@ def test_self_contained_css_and_woff2(theme):
     for encoded in fonts:
         font = base64.b64decode(encoded, validate=True)
         assert font.startswith(b"wOF2") and int.from_bytes(font[8:12], "big") == len(font)
+
+
+@pytest.mark.asyncio
+async def test_daily_card_and_text_keep_reward_snapshot_after_spending(
+    plugin, store, daily_event
+):
+    service = plugin.services.checkin_service
+    initial = await service.run_checkin(daily_event())
+    balance = initial.profile.coins
+    assert plugin.html_render.await_args.args[1]["coins_total"] == balance
+    await store.spend_coins(user_id="10001", cost=10)
+    repeated = await service.run_checkin(daily_event())
+    assert repeated.profile.coins == balance - 10
+    plugin.html_render.assert_awaited_once()
+    await store.purchase_theme(user_id="10001", theme_id="red", cost=1)
+    redrawn = await service.run_checkin(daily_event())
+    assert redrawn.profile.coins == balance - 11
+    assert plugin.html_render.await_count == 2
+    assert plugin.html_render.await_args.args[1]["coins_total"] == balance
+    plugin.checkin_cache = None
+    plugin.wire_services()
+    text = await service.run_checkin(daily_event())
+    assert f"签到时金币: {balance}，" in text.message
+    assert text.profile.coins == balance - 11
 
 
 def test_theme_aliases_and_shared_template_layout(monkeypatch, tmp_path):
@@ -89,11 +114,11 @@ def test_theme_aliases_and_shared_template_layout(monkeypatch, tmp_path):
 
 
 def test_help_asset_decodes():
-    path = ROOT / "assets/checkin_help_v4.1.png"
+    path = ROOT / "assets/checkin_help.png"
     assert path.is_file()
     with Image.open(path) as image:
         image.load()
-        assert image.format == "PNG" and image.width == 1440 and image.mode == "RGB"
+        assert image.format == "PNG" and image.width == 1120 and image.mode == "RGB"
 
 
 @pytest.mark.asyncio

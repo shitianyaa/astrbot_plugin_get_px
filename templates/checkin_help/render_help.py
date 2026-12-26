@@ -1,6 +1,6 @@
-"""Dev-only script: regenerate assets/checkin_help_v4.1.png via html_render.
+"""Dev-only script: regenerate assets/checkin_help.png via html_render.
 
-画布宽度固定 1440，高度随内容自适应（full_page 截图、不传 clip）；
+画布宽度固定 1120，高度随内容自适应（full_page 截图、不传 clip）；
 新增指令使内容变高时图片自动变高，不会再被固定尺寸裁切。
 """
 
@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from .help_template import _help_template  # noqa: E402
 
-OUT = Path(__file__).resolve().parents[2] / "assets" / "checkin_help_v4.1.png"
+OUT = Path(__file__).resolve().parents[2] / "assets" / "checkin_help.png"
 
 
 async def _main() -> None:
@@ -30,7 +30,7 @@ async def _main() -> None:
         options={
             "full_page": True,
             "type": "png",
-            "viewport": {"width": 1440, "height": 1200},
+            "viewport": {"width": 1120, "height": 1200},
             "animations": "disabled",
         },
     )

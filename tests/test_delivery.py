@@ -3,7 +3,7 @@
 import asyncio
 import socket
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, Mock
+from unittest.mock import ANY, AsyncMock, MagicMock, Mock
 
 import aiohttp
 from aiohttp_socks import ProxyConnector
@@ -18,8 +18,9 @@ from astrbot_plugin_get_px.pixiv import (
     PixivSafetyEvaluator,
     PixivSearchService,
 )
+from astrbot_plugin_get_px.pixiv.billing import CoinBillingService, ImageCharge
 from astrbot_plugin_get_px.pixiv.client import PixivClient, PixivPage
-from astrbot_plugin_get_px.pixiv.delivery import DeliveryStatus, send_once
+from astrbot_plugin_get_px.pixiv.delivery import DeliveryNotSubmitted, DeliveryStatus, send_once
 from astrbot_plugin_get_px.pixiv.discovery import DiscoveryService
 from astrbot_plugin_get_px.pixiv.downloader import ImageDownloader, ImageSizeLimitError
 from astrbot_plugin_get_px.pixiv.safety import (
@@ -78,35 +79,52 @@ async def test_explicit_path_error_switches_to_inline_once(tmp_path, event_facto
     assert retry.kwargs["message"][0]["data"]["file"].startswith("base64://")
 
 
-@pytest.mark.parametrize("mode", ["single", "forward"])
 @pytest.mark.parametrize(
-    "status, charged, pending",
+    "status, charged, pending, cache_error",
     [
-        (DeliveryStatus.CONFIRMED, True, False),
-        (DeliveryStatus.ACCEPTED, True, True),
-        (DeliveryStatus.TIMED_OUT, True, True),
-        (DeliveryStatus.UNKNOWN, False, True),
-        (DeliveryStatus.FAILED, False, False),
+        (DeliveryStatus.CONFIRMED, True, False, False),
+        (DeliveryStatus.ACCEPTED, True, True, False),
+        (DeliveryStatus.TIMED_OUT, True, True, False),
+        (DeliveryStatus.UNKNOWN, False, True, False),
+        (DeliveryStatus.FAILED, False, False, False),
+        # 最近作品缓存异常不能丢失计费、历史或协议端读文件窗口。
+        (DeliveryStatus.CONFIRMED, True, False, True),
+        (DeliveryStatus.TIMED_OUT, True, True, True),
+        (DeliveryStatus.UNKNOWN, False, True, True),
     ],
 )
 async def test_delivery_controls_charge_claim_and_retry(
-    service, tool_context, plugin, sender, store, image_index, status, charged, pending, mode
+    service, tool_context, plugin, sender, store, image_index, monkeypatch,
+    status, charged, pending, cache_error
 ):
     sender.return_value = status
-    result = await service.image(tool_context, {"mode": "artwork", "targets": [{"artwork": "1"}], "send_mode": mode})
+    if cache_error:
+        monkeypatch.setattr(plugin.recent_artworks, "record", Mock(side_effect=RuntimeError("cache")))
+    args = {"mode": "artwork", "targets": [{"artwork": "1"}]}
+    result = await service.image(tool_context, args)
     assert result["delivery"] == {status.value: 1}
     assert result["settlement"] == ("completed" if charged else "not_required")
     assert result["retry_allowed"] is (status is DeliveryStatus.FAILED)
-    scope = event_scope(tool_context.context.event)
+    event = tool_context.context.event
+    scope = event_scope(event)
     used = await image_index.get_used_illust_ids(scope)
     assert used == (set() if status is DeliveryStatus.FAILED else {"1"})
     assert bool(await image_index.get_used_illust_ids(scope, ignore_history=True)) is pending
-    assert plugin.downloader.defer_cleanup.called is pending
+    assert plugin.downloader.defer_cleanup.call_count == int(pending)
+    recent = plugin.recent_artworks.resolve_for_event(event)["artworks"]
+    assert bool(recent) is (not cache_error and status is not DeliveryStatus.FAILED)
     if status is not DeliveryStatus.FAILED:
-        repeated = await service.image(tool_context, {"mode": "artwork", "targets": [{"artwork": "1"}]})
-        assert repeated["duplicate_call"]
+        assert (await service.image(tool_context, args))["duplicate_call"]
     sender.assert_awaited_once()
-    assert (await store.find_profile("10001")).coins == (80 if charged else 100)
+    assert await store.get_balance_snapshot("10001") == (80 if charged else 100, 0)
+
+
+async def test_forward_charges_each_image_in_one_submission(service, tool_context, store, sender):
+    result = await service.image(tool_context, {"count": 2, "send_mode": "forward"})
+    sender.assert_awaited_once()
+    assert result["delivery"] == {"confirmed": 2}
+    assert result["settlement"] == "completed"
+    assert await store.get_balance_snapshot("10001") == (60, 0)
 
 
 @pytest.mark.parametrize("entry", ["command", "tool"])
@@ -130,17 +148,18 @@ async def test_mixed_batch_bills_original_price(plugin, service, tool_context, s
 
 
 async def test_paid_user_lock_survives_repeated_cancellation(
-    plugin, service, tool_context, store, sender, event_factory
+    plugin, service, tool_context, store, sender, event_factory, tmp_path, image_index, illust_factory
 ):
+    standalone, *_ = _standalone_pixiv_setup(tmp_path, store, image_index, illust_factory)
     started, release = asyncio.Event(), asyncio.Event()
-    spend = store.spend_coins
+    spend = store.settle_image_hold
 
     async def settle(**kwargs):
         started.set()
         await release.wait()
         return await spend(**kwargs)
 
-    store.spend_coins = AsyncMock(side_effect=settle)
+    store.settle_image_hold = AsyncMock(side_effect=settle)
     task = asyncio.create_task(service.image(tool_context, {}))
     try:
         await asyncio.wait_for(started.wait(), 3)
@@ -150,15 +169,154 @@ async def test_paid_user_lock_survives_repeated_cancellation(
         other = SimpleNamespace(context=SimpleNamespace(event=event_factory()), tool_call_timeout=60)
         busy = await service.image(other, {})
         assert not busy["delivery"] and "正在执行" in busy["message"]
-        assert plugin._paid_image_users == {"10001"}
+        # 另一独立装配的服务也必须尊重同一钱包上的预留。
+        with pytest.raises(QueryError) as conflict:
+            await standalone.execute_search(event_factory(group="other"), "", "1")
+        assert conflict.value.code == "busy"
+        assert plugin.services.pixiv_search.has_active_paid_user("10001")
+        assert await store.get_balance_snapshot("10001") == (100, 20)
         sender.assert_awaited_once()
     finally:
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await task
-    assert not plugin._paid_image_users
-    store.spend_coins.assert_awaited_once_with(user_id="10001", cost=20)
+    assert not plugin.services.pixiv_search.has_active_paid_user("10001")
+    assert not standalone.has_active_paid_user("10001")
+    store.settle_image_hold.assert_awaited_once_with(user_id="10001", owner=ANY, actual_cost=20)
     assert (await store.find_profile("10001")).coins == 80
+
+
+@pytest.mark.parametrize(
+    "reason,tool",
+    [("missing", True), ("no_wallet", False), ("no_user", False), ("read_error", False)],
+)
+async def test_paid_preflight_rejects_before_fetch_without_creating_user(
+    plugin, store, event_factory, sender, monkeypatch, tool, reason
+):
+    event = event_factory(user=" " if reason == "no_user" else "new")
+    if reason == "no_wallet":
+        plugin.checkin_store = None
+        plugin.wire_services()
+    if reason == "read_error":
+        monkeypatch.setattr(store, "acquire_image_hold", AsyncMock(side_effect=OSError("offline")))
+    result = await plugin.services.pixiv_search.execute_search(event, "", "1", tool=tool)
+    assert result.message and result.settlement == "not_required" and not result.delivery
+    assert await store.find_profile(event.get_sender_id()) is None
+    assert not store.has_active_image_hold(event.get_sender_id())
+    plugin.client.query_page.assert_not_awaited()
+    sender.assert_not_awaited()
+
+
+async def test_command_rejects_entire_order_and_free_search_skips_wallet(
+    plugin, store, event_factory, sender
+):
+    await store.add_coins(user_id="10001", amount=45)
+    search = plugin.services.pixiv_search
+    result = await search.execute_search(event_factory(), "", "3")
+    assert "金币不足" in result.message and "60" in result.message
+    assert await store.get_balance_snapshot("10001") == (45, 0)
+    plugin.client.query_page.assert_not_awaited()
+    plugin.config["pixiv_source"]["p_coin_cost"] = 0
+    store.acquire_image_hold = AsyncMock(side_effect=AssertionError)
+    event = event_factory()
+    charge = await search.image_charge_for_event(event)
+    assert charge.enabled and not charge.charging
+    result = await search.execute_search(event, "", "1")
+    assert result.delivery == {"confirmed": 1} and result.settlement == "not_required"
+    store.acquire_image_hold.assert_not_awaited()
+
+
+@pytest.mark.parametrize("stage", ["acquired", "fetch", "download", "build", "send"])
+async def test_cancelled_search_releases_budget_and_preserves_uncertain_delivery(
+    plugin, store, sender, event_factory, monkeypatch, stage
+):
+    await store.add_coins(user_id="10001", amount=100)
+    search = plugin.services.pixiv_search
+    entered, resume = asyncio.Event(), asyncio.Event()
+    acquire = store.acquire_image_hold
+
+    async def block(*args, **kwargs):
+        hold = await acquire(**kwargs) if stage == "acquired" else None
+        entered.set()
+        await resume.wait()
+        return hold
+
+    if stage == "acquired":
+        monkeypatch.setattr(store, "acquire_image_hold", block)
+    elif stage == "fetch":
+        plugin.client.query_page.side_effect = block
+    elif stage == "download":
+        plugin.downloader.download_for_send.side_effect = block
+    else:
+        sender.side_effect = [DeliveryStatus.CONFIRMED, DeliveryNotSubmitted()
+                              if stage == "build" else asyncio.CancelledError()]
+    task = asyncio.create_task(search.execute_search(event_factory(), "", "2"))
+    if stage in ("acquired", "fetch", "download"):
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            assert await store.get_balance_snapshot("10001") == (100, 40)
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+        finally:
+            resume.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 3)
+    assert not search.has_active_paid_user("10001")
+    assert await store.get_balance_snapshot("10001") == (80 if stage in ("build", "send") else 100, 0)
+    assert plugin.downloader.defer_cleanup.called is (stage == "send")
+
+
+async def test_concurrent_session_finish_shares_result_and_charges_unique_pages(store):
+    await store.add_coins(user_id="u", amount=80)
+    session = await CoinBillingService().begin_image_charge(
+        ImageCharge(20, store), user_id="u", requested_count=3, allow_partial=False
+    )
+    session.mark_delivery(DeliveryStatus.ACCEPTED, ["9", "9:1"])
+    session.mark_delivery(DeliveryStatus.CONFIRMED, ["9:1"])
+    session.mark_delivery(DeliveryStatus.UNKNOWN, ["9:2"])
+    first, second = await asyncio.gather(session.finish(), session.finish())
+    assert first == second == await session.finish()
+    assert first.status == "completed" and first.sent_count == 2 and first.cost == 40
+    assert await store.get_balance_snapshot("u") == (40, 0)
+
+
+async def test_minimal_wallet_is_busy_during_read_and_fails_closed():
+    entered, resume = asyncio.Event(), asyncio.Event()
+    profile = SimpleNamespace(coins=25)
+
+    async def read(user):
+        entered.set()
+        await resume.wait()
+        return profile
+
+    wallet = SimpleNamespace(
+        find_profile=read,
+        spend_coins=AsyncMock(return_value=SimpleNamespace(success=False, message="拒绝扣款")),
+    )
+    billing = CoinBillingService()
+
+    async def begin():
+        return await billing.begin_image_charge(
+            ImageCharge(20, wallet), user_id="u", requested_count=2, allow_partial=True
+        )
+
+    task = asyncio.create_task(begin())
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        with pytest.raises(QueryError) as busy:
+            await begin()
+        assert busy.value.code == "busy"
+    finally:
+        resume.set()
+    session = await task
+    assert session.effective_count == 1 and session.balance_limited
+    session.mark_delivery(DeliveryStatus.CONFIRMED, ["1"])
+    assert (await session.finish()).status == "failed"
+    wallet.spend_coins.assert_awaited_once_with(user_id="u", cost=20)
+    wallet.find_profile = AsyncMock(side_effect=OSError("offline"))
+    assert not (await begin()).allowed
+    assert not billing.has_active_user("u")
 
 
 def session_for(response):
@@ -648,40 +806,24 @@ def _standalone_pixiv_setup(tmp_path, store, image_index, illust_factory, *, tok
     return search_service, client, downloader, recent, safety_service
 
 
-@pytest.mark.parametrize(
-    "status,charged,pending",
-    [
-        (DeliveryStatus.CONFIRMED, True, False),
-        (DeliveryStatus.ACCEPTED, True, True),
-        (DeliveryStatus.TIMED_OUT, True, True),
-        (DeliveryStatus.UNKNOWN, False, True),
-        (DeliveryStatus.FAILED, False, False),
-    ],
-)
-async def test_standalone_composed_search_and_command_service_semantics(
-    tmp_path, store, image_index, illust_factory, event_factory, sender, status, charged, pending
+async def test_standalone_command_uses_injected_wallet_and_delivery_host(
+    tmp_path, store, image_index, illust_factory, event_factory, sender
 ):
     await store.add_coins(user_id="10001", amount=100)
-    search_service, _client, downloader, recent, _safety = _standalone_pixiv_setup(
+    search, _, _, recent, _ = _standalone_pixiv_setup(
         tmp_path, store, image_index, illust_factory, use_framework_send=True
     )
-    cmd_service = PixivCommandService(search_service)
-    sender.return_value = status
     event = event_factory()
-
-    replies = [reply async for reply in cmd_service.handle(event, "artwork", "1")]
+    replies = [reply async for reply in PixivCommandService(search).handle(event, "artwork", "1")]
     assert replies == []
-    assert sender.await_count == 1
+    sender.assert_awaited_once()
     delivery_host = sender.await_args.kwargs["plugin"]
     assert delivery_host._cfg_bool("onebot_use_framework_send", False) is True
-    assert delivery_host._onebot_diagnostics is search_service.diagnostics
-
-    scope = PixivSearchService.event_scope(event)
-    assert await image_index.get_used_illust_ids(scope) == (set() if status is DeliveryStatus.FAILED else {"1"})
-    assert bool(await image_index.get_used_illust_ids(scope, ignore_history=True)) is pending
-    assert downloader.defer_cleanup.called is pending
-    assert (await store.find_profile("10001")).coins == (80 if charged else 100)
-    assert bool(recent.resolve_for_event(event)["artworks"]) is (status is not DeliveryStatus.FAILED)
+    assert delivery_host._onebot_diagnostics is search.diagnostics
+    assert recent.resolve_for_event(event)["artworks"]
+    assert await store.get_balance_snapshot("10001") == (80, 0)
+    event.send.assert_awaited_once()
+    assert "消耗 20 金币" in event.send.await_args.args[0].chain[0].text
 
 
 async def test_standalone_command_token_guard_rate_limit_and_discovery_fingerprint(
@@ -737,36 +879,3 @@ async def test_standalone_command_token_guard_rate_limit_and_discovery_fingerpri
         event_factory(), "cat", "1", query=ArtworkQuery(mode="search", tag="cat")
     )
     assert outcome.delivery == {"confirmed": 1}
-
-
-async def test_standalone_paid_lock_and_shielded_cleanup(
-    tmp_path, store, image_index, illust_factory, event_factory, sender
-):
-    await store.add_coins(user_id="10001", amount=100)
-    search_service, *_ = _standalone_pixiv_setup(
-        tmp_path, store, image_index, illust_factory
-    )
-    started, release = asyncio.Event(), asyncio.Event()
-    orig_spend = store.spend_coins
-
-    async def slow_spend(**kwargs):
-        started.set()
-        await release.wait()
-        return await orig_spend(**kwargs)
-
-    store.spend_coins = AsyncMock(side_effect=slow_spend)
-    task = asyncio.create_task(search_service.execute_search(event_factory(), "", "1"))
-    try:
-        await asyncio.wait_for(started.wait(), 3)
-        task.cancel()
-        await asyncio.sleep(0)
-        task.cancel()
-        with pytest.raises(QueryError) as exc:
-            await search_service.execute_search(event_factory(), "", "1")
-        assert exc.value.code == "busy"
-    finally:
-        release.set()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-    assert not search_service._get_paid_image_users()
-    assert (await store.find_profile("10001")).coins == 80

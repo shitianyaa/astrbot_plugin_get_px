@@ -32,7 +32,8 @@ from astrbot_plugin_get_px.pixiv import (
     PixivSafetyEvaluator,
     PixivSearchService,
 )
-from astrbot_plugin_get_px.pixiv.query import MAX_IMAGE_COUNT
+from astrbot_plugin_get_px.pixiv.billing import CoinBillingService
+from astrbot_plugin_get_px.pixiv.query import MAX_IMAGE_COUNT, QueryError
 from astrbot_plugin_get_px.pixiv.usage import ImageIndexStore
 
 
@@ -208,6 +209,7 @@ async def test_initialize_wires_services_and_terminate_clears_bindings(
         assert plugin.services.data_dir == tmp_path / "astrbot_plugin_get_px"
         assert plugin.services.image_index is plugin.image_index
         assert plugin.services.checkin_store is plugin.checkin_store
+        assert plugin.services.pixiv_search.billing is plugin.services.pixiv_billing
         assert plugin.services.image_tools is plugin.image_tools
         assert plugin.image_index._get_conn().execute("PRAGMA user_version").fetchone()[0] == 2
 
@@ -225,11 +227,59 @@ async def test_initialize_wires_services_and_terminate_clears_bindings(
     try:
         assert len(registry.registered_web_apis) == 23 and len(registry.func_list) == 5
         assert plugin.services.checkin_greeting is not first_bindings.checkin_greeting
+        assert plugin.services.pixiv_billing is not first_bindings.pixiv_billing
         assert not plugin.services.checkin_greeting._closed
         assert not plugin.services.diagnostics._closed
     finally:
         await plugin.terminate()
     assert registry.identities() == baseline and plugin.services is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["policy", "settle"])
+async def test_terminate_drains_search_before_closing_dependencies(
+    plugin, store, sender, event_factory, monkeypatch, stage
+):
+    await store.add_coins(user_id="10001", amount=100)
+    search = plugin.services.pixiv_search
+    entered, resume = asyncio.Event(), asyncio.Event()
+    original = store.settle_image_hold
+
+    async def pause(*args, **kwargs):
+        entered.set()
+        await resume.wait()
+        return await original(**kwargs)
+
+    if stage == "policy":
+        monkeypatch.setattr(search, "_checkin_enabled_reader", pause)
+    else:
+        monkeypatch.setattr(store, "settle_image_hold", pause)
+    plugin.client.close = AsyncMock()
+    plugin.downloader.close = AsyncMock()
+    closing = asyncio.Event()
+    close = search.close
+
+    async def start_close():
+        closing.set()
+        await close()
+
+    monkeypatch.setattr(search, "close", start_close)
+    running = asyncio.create_task(search.execute_search(event_factory(), "", "1"))
+    await asyncio.wait_for(entered.wait(), 3)
+    closing_task = asyncio.create_task(plugin.terminate())
+    try:
+        await asyncio.wait_for(closing.wait(), 3)
+        if stage == "settle":
+            assert not closing_task.done() and plugin.checkin_store is store
+            plugin.downloader.close.assert_not_awaited()
+        with pytest.raises(QueryError) as stopped:
+            await search.execute_search(event_factory(), "", "1")
+        assert stopped.value.code == "unavailable"
+    finally:
+        resume.set()
+        await asyncio.wait_for(closing_task, 3)
+    assert running.cancelled() and plugin.services is None
+    assert await store.get_balance_snapshot("10001") == (80 if stage == "settle" else 100, 0)
 
 
 @pytest.mark.asyncio
@@ -410,6 +460,7 @@ def test_zero_mixin_and_package_boundary_guards(plugin):
     assert GetPxPlugin.__bases__ == (Star,)
     assert CheckinStore.__bases__ == (object,)
     assert isinstance(plugin.services.pixiv_safety, PixivSafetyEvaluator)
+    assert isinstance(plugin.services.pixiv_billing, CoinBillingService)
     assert isinstance(plugin.services.pixiv_search, PixivSearchService)
     assert isinstance(plugin.services.pixiv_commands, PixivCommandService)
     assert isinstance(plugin.services.checkin_renderer, CheckinRenderer)
