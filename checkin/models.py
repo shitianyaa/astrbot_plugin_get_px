@@ -88,7 +88,7 @@ class CheckinRecord:
     greeting_source: str = "local"
     greeting_attribution: str = ""
     secondary_note: str = ""
-    template_version: str = "default:1"
+    template_version: str = field(default_factory=lambda: get_checkin_theme("default").template_version)
     theme_id: str = "default"
     render_tier: str = "省流量"
 
@@ -168,6 +168,21 @@ class CoinSpendResult:
     message: str
 
 
+class ActiveCoinHoldError(ValueError):
+    """在途取图预留与当前调账或整库导入冲突。"""
+
+
+@dataclass(frozen=True)
+class CoinHoldResult:
+    status: str  # "acquired" | "busy" | "insufficient"
+    owner: str = ""
+    reserved_count: int = 0
+    reserved_coins: int = 0
+    balance: int = 0
+    available: int = 0
+    message: str = ""
+
+
 @dataclass(frozen=True)
 class CardBackground:
     image_path: str = ""
@@ -225,7 +240,7 @@ CHECKIN_THEMES: dict[str, CheckinTheme] = {
         theme_id="default",
         code="00",
         name="米白",
-        version=1,
+        version=2,
         description="默认米白主题",
         price=0,
     ),
@@ -233,7 +248,7 @@ CHECKIN_THEMES: dict[str, CheckinTheme] = {
         theme_id="blue",
         code="01",
         name="蓝晒",
-        version=2,
+        version=3,
         description="钴蓝平面与利萨如曲线印记主题",
         price=1500,
         kicker="蓝晒印记 · 每日签到",
@@ -245,7 +260,7 @@ CHECKIN_THEMES: dict[str, CheckinTheme] = {
         theme_id="red",
         code="02",
         name="红黑",
-        version=2,
+        version=3,
         description="高对比红黑斜切视觉主题",
         price=1500,
     ),
@@ -253,7 +268,7 @@ CHECKIN_THEMES: dict[str, CheckinTheme] = {
         theme_id="yellow",
         code="03",
         name="墨鲤",
-        version=2,
+        version=3,
         description="宣纸水墨双鲤与手绘水波主题",
         price=1500,
         kicker="墨鲤双游 · 水墨签到",
@@ -265,7 +280,7 @@ CHECKIN_THEMES: dict[str, CheckinTheme] = {
         theme_id="spring",
         code="04",
         name="新柳",
-        version=1,
+        version=2,
         description="新柳入春的青绿古风主题",
         price=1500,
         kicker="新柳入卷 · 春日签到",
@@ -276,7 +291,7 @@ CHECKIN_THEMES: dict[str, CheckinTheme] = {
         theme_id="summer",
         code="05",
         name="荷风",
-        version=1,
+        version=2,
         description="荷风送香的青碧夏日主题",
         price=1500,
         kicker="荷风送香 · 夏日签到",
@@ -287,7 +302,7 @@ CHECKIN_THEMES: dict[str, CheckinTheme] = {
         theme_id="autumn",
         code="06",
         name="丹枫",
-        version=1,
+        version=2,
         description="丹枫入卷的赭金秋日主题",
         price=1500,
         kicker="丹枫入卷 · 秋日签到",
@@ -298,7 +313,7 @@ CHECKIN_THEMES: dict[str, CheckinTheme] = {
         theme_id="winter",
         code="07",
         name="寒梅",
-        version=1,
+        version=2,
         description="疏梅映雪的墨蓝冬日主题",
         price=1500,
         kicker="疏梅映雪 · 冬日签到",

@@ -156,6 +156,43 @@ async def test_distinct_tasks_share_event_limit_and_repeat_is_idempotent(
 
 
 @pytest.mark.asyncio
+async def test_context_reports_book_balance_and_affordability_without_reserving(
+    plugin, service, store, tool_context, sender
+):
+    hold = await store.acquire_image_hold(
+        user_id="10001", unit_cost=20, requested_count=3, allow_partial=False
+    )
+    state = await service.get_context(tool_context, {})
+    assert state["balance"] == 100 and state["affordable_count"] == 2
+    assert "预留" in state["guidance"] and "繁忙" in state["guidance"]
+    busy = await service.image(tool_context, {})
+    assert "正在执行" in busy["message"] and not busy["delivery"]
+    sender.assert_not_awaited()
+    assert await store.get_balance_snapshot("10001") == (100, 60)
+    await store.release_image_hold(user_id="10001", owner=hold.owner)
+    assert (await service.get_context(tool_context, {}))["affordable_count"] == 5
+    plugin.config["checkin_basic"]["checkin_enabled"] = False
+    store.get_balance_snapshot = AsyncMock(side_effect=AssertionError)
+    free = await service.get_context(tool_context, {})
+    assert not free["charging"] and free["balance"] is free["affordable_count"] is None
+    store.get_balance_snapshot.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_unknown_settlement_does_not_retry_or_leak_budget(
+    service, store, tool_context, sender
+):
+    store.settle_image_hold = AsyncMock(side_effect=OSError("unavailable"))
+    result = await service.image(tool_context, {})
+    assert result["settlement"] == "unknown" and not result["retry_allowed"]
+    assert "核对" in result["message"]
+    assert (await service.image(tool_context, {}))["duplicate_call"]
+    sender.assert_awaited_once()
+    store.settle_image_hold.assert_awaited_once()
+    assert await store.get_balance_snapshot("10001") == (100, 0)
+
+
+@pytest.mark.asyncio
 async def test_affordable_count_and_notice_are_not_replayed(
     plugin, service, tool_context, store, sender
 ):

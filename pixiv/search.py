@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Callable
 
@@ -7,10 +8,11 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
 from astrbot.core.star.filter.command import GreedyStr
 
+from .billing import CoinBillingService, ImageCharge, WalletProtocol
 from .catalog import CandidateStream, source_order
 from .client import SourceRequest
 from .delivery import log_delivery_error
-from .execution import ImageCharge, SearchExecution, SearchResult, WalletProtocol
+from .execution import SearchExecution, SearchResult
 from .safety import (
     PixivSafetyEvaluator,
     RuntimeOptionsSnapshot,
@@ -81,7 +83,7 @@ class PixivSearchService:
         checkin_enabled_for: Callable[[AstrMessageEvent], object] | None = None,
         init_client: Callable[[], None] | None = None,
         check_rate_limit: Callable[[str], int] | None = None,
-        paid_image_users: set[str] | None = None,
+        billing: CoinBillingService | None = None,
         safety_evaluator: PixivSafetyEvaluator | None = None,
     ) -> None:
         self._plugin = plugin
@@ -99,9 +101,9 @@ class PixivSearchService:
         self._checkin_enabled_reader = checkin_enabled_for
         self._init_client_fn = init_client
         self._check_rate_limit_fn = check_rate_limit
-        self._paid_image_users = (
-            paid_image_users if paid_image_users is not None else set()
-        )
+        self.billing = billing if billing is not None else CoinBillingService()
+        self._active_searches: dict[asyncio.Task, str | None] = {}
+        self._closed = False
         self._last_request: dict[str, float] = {}
         self._delivery_adapter = _StandaloneDeliveryHost(self)
         self.safety_evaluator = (
@@ -118,7 +120,7 @@ class PixivSearchService:
         cls,
         plugin: object,
         *,
-        paid_image_users: set[str] | None = None,
+        billing: CoinBillingService | None = None,
         safety_evaluator: PixivSafetyEvaluator | None = None,
     ) -> PixivSearchService:
         """从插件或鸭子类型宿主构建动态解析协作者的搜索服务。"""
@@ -128,7 +130,7 @@ class PixivSearchService:
             runtime_options=lambda: read_runtime_options(plugin),
             safety_policy=lambda event=None: resolve_content_safety_policy(plugin, event),
             checkin_enabled_for=lambda event: cls._plugin_checkin_enabled(plugin, event),
-            paid_image_users=paid_image_users,
+            billing=billing,
             safety_evaluator=safety_evaluator,
         )
 
@@ -233,8 +235,18 @@ class PixivSearchService:
     def delivery_host(self):
         return self._plugin if self._plugin is not None else self._delivery_adapter
 
-    def _get_paid_image_users(self) -> set[str]:
-        return self._paid_image_users
+    def has_active_paid_user(self, user_id: str) -> bool:
+        return user_id in self._active_searches.values() or self.billing.has_active_user(
+            user_id, self.wallet
+        )
+
+    async def close(self) -> None:
+        self._closed = True
+        tasks = tuple(t for t in self._active_searches if t is not asyncio.current_task())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     @staticmethod
     def should_use_forward(
@@ -261,34 +273,12 @@ class PixivSearchService:
         cost = self.p_unit_cost()
         wallet = self.wallet
         if cost <= 0:
-            return ImageCharge(0, wallet)
+            return ImageCharge(0, wallet, enabled=False)
         if self._checkin_enabled_reader is not None:
             enabled, _ = await self._checkin_enabled_reader(event)
         else:
             enabled = False
-        return ImageCharge(cost if enabled else 0, wallet)
-
-    async def p_balance_error(
-        self, user_id: str, count: int, *, charge: ImageCharge | None = None
-    ) -> str:
-        """返回余额不足提示；余额充足或钱包不可用时返回空串。"""
-        if charge is None:
-            charge = ImageCharge(self.p_unit_cost(), self.wallet)
-        cost = charge.unit_cost
-        if not user_id or cost <= 0 or count <= 0 or charge.wallet is None:
-            return ""
-        try:
-            profile = await charge.wallet.get_profile(user_id)
-        except Exception as exc:
-            logger.warning(
-                f"{LOG_PREFIX} /p 金币预检失败，本次免检放行: "
-                f"error_type={type(exc).__name__}"
-            )
-            return ""
-        total = cost * count
-        if profile.coins < total:
-            return f"金币不足，需要 {total}，当前只有 {profile.coins}。"
-        return ""
+        return ImageCharge(cost, wallet, enabled=bool(enabled))
 
     def ensure_client_or_error(self, event: AstrMessageEvent) -> bool:
         lolicon = self.lolicon_client
@@ -479,40 +469,43 @@ class PixivSearchService:
         query: ArtworkQuery | None = None,
         rate_limit_checked: bool = False,
     ) -> SearchResult:
-        candidate_stream = (
-            CandidateStream(
-                self, event, query, None, selection or ImageSelection(), delivery=True
-            )
-            if query is not None and query.mode != "auto"
-            else None
-        )
-        charge = await self.image_charge_for_event(event)
-        execution = SearchExecution(
-            self,
-            event,
-            tag,
-            count_str,
-            charge=charge,
-            tool=tool,
-            result=result,
-            selection_deadline=selection_deadline,
-            send_mode=send_mode,
-            selection=selection,
-            candidate_stream=candidate_stream,
-            rate_limit_checked=rate_limit_checked,
-        )
-        if not charge.charging:
-            return await execution.run()
-        users = self._get_paid_image_users()
-        user_id = execution.sender_id
-        if user_id in users:
-            raise QueryError("busy", "当前已有一笔收费取图正在执行，请稍后另发消息再试。")
-        # 检查和登记之间没有 await；标记覆盖余额预检到结算清理完成。
-        users.add(user_id)
+        if self._closed:
+            raise QueryError("unavailable", "取图服务已停止，本次未执行。")
+        # 在首次等待前登记，卸载时也能等到仍在读取会话策略的请求退出。
+        task = asyncio.current_task()
+        self._active_searches[task] = None
         try:
+            charge = await self.image_charge_for_event(event)
+            candidate_stream = (
+                CandidateStream(
+                    self, event, query, None, selection or ImageSelection(), delivery=True
+                )
+                if query is not None and query.mode != "auto"
+                else None
+            )
+            execution = SearchExecution(
+                self,
+                event,
+                tag,
+                count_str,
+                charge=charge,
+                billing=self.billing,
+                tool=tool,
+                result=result,
+                selection_deadline=selection_deadline,
+                send_mode=send_mode,
+                selection=selection,
+                candidate_stream=candidate_stream,
+                rate_limit_checked=rate_limit_checked,
+            )
+            # 冻结在扣库后即可释放，同用户单活持续到通知和文件清理结束。
+            if charge.charging and execution.sender_id:
+                if self.has_active_paid_user(execution.sender_id):
+                    raise QueryError("busy", "当前已有一笔收费取图正在执行，请稍后另发消息再试。")
+                self._active_searches[task] = execution.sender_id
             return await execution.run()
         finally:
-            users.discard(user_id)
+            self._active_searches.pop(task, None)
 
 
 # ── /p、/pd、/pr 指令参数适配与分发 ───────────────────────────────────

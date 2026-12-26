@@ -5,13 +5,17 @@ from collections.abc import Callable
 from contextlib import closing
 from datetime import date, datetime
 from pathlib import Path
+import secrets
 import sqlite3
+import threading
 from typing import Any, TypeVar
+import weakref
 
 from ..async_utils import run_locked_io
 from . import features, ranking, records, schema, snapshot as backup_store
 from .models import (
     SHANGHAI_TZ,
+    ActiveCoinHoldError,
     BackgroundRefreshResult,
     BoostPurchaseResult,
     CheckinGlobalEvent,
@@ -19,8 +23,10 @@ from .models import (
     CheckinRecord,
     CheckinResult,
     CheckinUserPreference,
+    CoinHoldResult,
     CoinSpendResult,
     ThemePurchaseResult,
+    get_checkin_theme,
     validate_checkin_render_tier,
 )
 from .rules import CheckinRewardSettings
@@ -36,12 +42,40 @@ from .snapshot import (
 _T = TypeVar("_T")
 
 
+class _WalletState:
+    """同一事件循环中连接同一数据库的 Store 共用锁和预留。"""
+
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+        self.holds: dict[str, tuple[str, int]] = {}
+
+
+# Store 可由初始化工作线程创建。最后一个 Store 退出后无需永久保留路径。
+_wallet_states: weakref.WeakValueDictionary[Path, _WalletState] = weakref.WeakValueDictionary()
+_registry_lock = threading.Lock()
+
+
 class CheckinStore:
     def __init__(self, data_dir: Path | str):
         self._db_path = Path(data_dir) / "checkin.sqlite3"
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = asyncio.Lock()
+        path = self._db_path.resolve()
+        with _registry_lock:
+            self._wallet = _wallet_states.setdefault(path, _WalletState())
+        self._lock = self._wallet.lock
+        self._coin_holds = self._wallet.holds
         self._init_db()
+
+    def _held_coins_unlocked(self, user_id: str) -> int:
+        hold = self._coin_holds.get(user_id)
+        return hold[1] if hold is not None else 0
+
+    def _check_import_allowed(self) -> None:
+        if self._coin_holds:
+            raise ActiveCoinHoldError("有收费取图正在进行，请稍后再导入签到备份。")
+
+    def has_active_image_hold(self, user_id: str) -> bool:
+        return str(user_id or "") in self._coin_holds
 
     @staticmethod
     def today_key() -> str:
@@ -107,6 +141,159 @@ class CheckinStore:
                 immediate=immediate,
                 **kwargs,
             )
+
+    async def _run_write_with_hold(
+        self,
+        fn: Callable[..., _T],
+        /,
+        *,
+        user_id: str,
+        dated: bool = False,
+        **kwargs: Any,
+    ) -> _T:
+        async with self._lock:
+            reserved_coins = self._held_coins_unlocked(user_id)
+
+            def write(conn: sqlite3.Connection) -> _T:
+                # 等待 Store 锁或 BEGIN IMMEDIATE 时可能跨过北京时间午夜。
+                if dated:
+                    kwargs["date_key"] = self.today_key()
+                return fn(
+                    conn, user_id=user_id, now=self.now_iso(),
+                    reserved_coins=reserved_coins, **kwargs,
+                )
+
+            return await run_locked_io(self._run_sync_write, write)
+
+    async def get_balance_snapshot(self, user_id: str) -> tuple[int, int]:
+        """返回 (账面金币, 在途取图冻结金币)，无档案时按 0 返回且不建档。"""
+        user_id = str(user_id or "")
+        if not user_id:
+            return 0, 0
+        async with self._lock:
+            profile = await run_locked_io(
+                self._run_sync_read, records.find_profile, user_id
+            )
+            balance = profile.coins if profile is not None else 0
+            return balance, self._held_coins_unlocked(user_id)
+
+    async def acquire_image_hold(
+        self,
+        *,
+        user_id: str,
+        unit_cost: int,
+        requested_count: int,
+        allow_partial: bool,
+    ) -> CoinHoldResult:
+        """在 Store 锁内原子检查账面余额并登记收费取图预留，不自动建档。"""
+        if isinstance(unit_cost, bool) or not isinstance(unit_cost, int) or unit_cost <= 0:
+            raise ValueError("unit_cost must be a positive integer")
+        if (
+            isinstance(requested_count, bool)
+            or not isinstance(requested_count, int)
+            or requested_count < 1
+        ):
+            raise ValueError("requested_count must be a positive integer")
+        user_id = str(user_id or "")
+        if not user_id.strip():
+            raise ValueError("user_id is required")
+        async with self._lock:
+            if user_id in self._coin_holds:
+                return CoinHoldResult(
+                    status="busy",
+                    message="当前已有一笔收费取图正在执行，请稍后另发消息再试。",
+                )
+            profile = await run_locked_io(
+                self._run_sync_read, records.find_profile, user_id
+            )
+            balance = profile.coins if profile is not None else 0
+            if allow_partial:
+                affordable = balance // unit_cost
+                if affordable <= 0:
+                    return CoinHoldResult(
+                        status="insufficient",
+                        balance=balance,
+                        available=balance,
+                        message="现在的金币不够取图，签到后再来吧。",
+                    )
+                reserved_count = min(requested_count, affordable)
+            else:
+                needed = unit_cost * requested_count
+                if balance < needed:
+                    return CoinHoldResult(
+                        status="insufficient",
+                        balance=balance,
+                        available=balance,
+                        message=f"金币不足，需要 {needed}，当前只有 {balance}。",
+                    )
+                reserved_count = requested_count
+            reserved_coins = unit_cost * reserved_count
+            owner = secrets.token_hex(16)
+            self._coin_holds[user_id] = (owner, reserved_coins)
+            return CoinHoldResult(
+                status="acquired",
+                owner=owner,
+                reserved_count=reserved_count,
+                reserved_coins=reserved_coins,
+                balance=balance,
+                available=balance - reserved_coins,
+            )
+
+    async def settle_image_hold(
+        self,
+        *,
+        user_id: str,
+        owner: str,
+        actual_cost: int,
+    ) -> CoinSpendResult:
+        """按预留令牌结算实际扣款，工作线程结束后再释放预留。"""
+        if isinstance(actual_cost, bool) or not isinstance(actual_cost, int) or actual_cost < 0:
+            raise ValueError("actual_cost must be a non-negative integer")
+        user_id = str(user_id or "")
+        if not user_id or not owner:
+            raise ValueError("user_id and owner are required")
+        async with self._lock:
+            current = self._coin_holds.get(user_id)
+            if current is None or current[0] != owner:
+                raise ValueError("invalid or already settled coin hold")
+            if actual_cost > current[1]:
+                raise ValueError("actual cost exceeds reserved coin hold")
+            try:
+                if actual_cost == 0:
+                    profile = await run_locked_io(
+                        self._run_sync_read, records.find_profile, user_id
+                    )
+                    if profile is None:
+                        raise LookupError("预留对应的用户档案不存在")
+                    return CoinSpendResult(
+                        success=True,
+                        profile=profile,
+                        cost=0,
+                        message="无需扣费",
+                    )
+                return await run_locked_io(
+                    self._run_sync_write,
+                    records.spend_coins,
+                    user_id=user_id,
+                    cost=actual_cost,
+                    now=self.now_iso(),
+                    reserved_coins=0,
+                )
+            finally:
+                if self._coin_holds.get(user_id) == current:
+                    self._coin_holds.pop(user_id, None)
+
+    async def release_image_hold(self, *, user_id: str, owner: str) -> bool:
+        """按令牌释放未扣款的在途预留。"""
+        user_id = str(user_id or "")
+        if not user_id or not owner:
+            return False
+        async with self._lock:
+            current = self._coin_holds.get(user_id)
+            if current is None or current[0] != owner:
+                return False
+            self._coin_holds.pop(user_id, None)
+            return True
 
     def converge_legacy_group_policy_schema(self) -> dict[str, object]:
         with closing(self._connect()) as conn:
@@ -184,17 +371,24 @@ class CheckinStore:
             streak_days=streak_days,
             boost_action=boost_action,
         )
-        return await self._run_write(
-            records.update_checkin_member,
-            user_id=clean_user_id,
-            coins=coins,
-            affection=normalized_affection,
-            total_days=total_days,
-            streak_days=streak_days,
-            boost_action=boost_action,
-            today_key=self.today_key(),
-            now=self.now_iso(),
-        )
+        async with self._lock:
+            held = self._held_coins_unlocked(clean_user_id)
+            if coins < held:
+                raise ActiveCoinHoldError(
+                    f"该成员当前有 {held} 金币正在取图结算中，调整后的金币不能低于 {held}。"
+                )
+            return await run_locked_io(
+                self._run_sync_write,
+                records.update_checkin_member,
+                user_id=clean_user_id,
+                coins=coins,
+                affection=normalized_affection,
+                total_days=total_days,
+                streak_days=streak_days,
+                boost_action=boost_action,
+                today_key=self.today_key(),
+                now=self.now_iso(),
+            )
 
     async def get_today_record(self, user_id: str) -> CheckinRecord | None:
         return await self._run_read(
@@ -210,7 +404,7 @@ class CheckinStore:
         username: str,
         bot_name: str,
         theme_id: str = "default",
-        template_version: str = "default:1",
+        template_version: str = "",
         group_id: str = "",
         group_name: str = "",
         platform: str = "",
@@ -227,7 +421,7 @@ class CheckinStore:
             username=str(username or user_id),
             bot_name=str(bot_name or "neko"),
             theme_id=str(theme_id or "default"),
-            template_version=str(template_version or "default:1"),
+            template_version=str(template_version or get_checkin_theme(theme_id).template_version),
             group_id=str(group_id or ""),
             group_name=str(group_name or ""),
             platform=str(platform or ""),
@@ -235,10 +429,9 @@ class CheckinStore:
         )
 
     async def purchase_boost(self, *, user_id: str, days: int) -> BoostPurchaseResult:
-        return await self._run_write(
+        return await self._run_write_with_hold(
             records.purchase_boost,
-            date_key=self.today_key(),
-            now=self.now_iso(),
+            dated=True,
             user_id=str(user_id or ""),
             days=days,
         )
@@ -303,12 +496,14 @@ class CheckinStore:
         title: str,
         author: str,
         quality: str = "",
+        expected_date_key: str = "",
     ) -> BackgroundRefreshResult:
         user_id = str(user_id or "")
         if not user_id:
             raise ValueError("user_id is required")
-        return await self._run_write(
+        return await self._run_write_with_hold(
             records.purchase_background_refresh,
+            dated=True,
             user_id=user_id,
             cost=max(0, int(cost)),
             mode=str(mode or ""),
@@ -317,8 +512,7 @@ class CheckinStore:
             title=str(title or ""),
             author=str(author or ""),
             quality=str(quality or ""),
-            date_key=self.today_key(),
-            now=self.now_iso(),
+            expected_date_key=str(expected_date_key or ""),
         )
 
     async def spend_coins(self, *, user_id: str, cost: int) -> CoinSpendResult:
@@ -327,15 +521,14 @@ class CheckinStore:
         user_id = str(user_id or "")
         if not user_id:
             raise ValueError("user_id is required")
-        return await self._run_write(
+        return await self._run_write_with_hold(
             records.spend_coins,
             user_id=user_id,
             cost=int(cost),
-            now=self.now_iso(),
         )
 
     async def add_coins(self, *, user_id: str, amount: int) -> CoinSpendResult:
-        """退回金币，用于跨插件发放失败后的补偿。"""
+        """增加用户金币（通用入账或补偿，不修改历史签到记录）。"""
         if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
             raise ValueError("coin amount must be a positive integer")
         user_id = str(user_id or "")
@@ -376,7 +569,7 @@ class CheckinStore:
             greeting=str(greeting or ""),
             greeting_source=validated_source,
             secondary_note=str(secondary_note or ""),
-            template_version=str(template_version or "default:1"),
+            template_version=str(template_version or get_checkin_theme("default").template_version),
             greeting_attribution=str(greeting_attribution or ""),
             now=self.now_iso(),
         )
@@ -570,13 +763,12 @@ class CheckinStore:
             raise ValueError("user_id is required")
         if not theme_id or theme_id == "default":
             raise ValueError("默认主题无需购买")
-        return await self._run_write(
+        return await self._run_write_with_hold(
             features.purchase_theme,
+            dated=True,
             user_id=user_id,
             theme_id=theme_id,
             configured_cost=cost,
-            date_key=self.today_key(),
-            now=self.now_iso(),
         )
 
     async def select_theme(self, *, user_id: str, theme_id: str) -> str:
@@ -641,6 +833,7 @@ class CheckinStore:
 
     async def import_snapshot(self, snapshot: dict[str, Any]) -> dict[str, Any]:
         async with self._lock:
+            self._check_import_allowed()
             return await run_locked_io(self._import_snapshot_sync, snapshot)
 
     async def import_snapshot_with_rollback(
@@ -673,4 +866,5 @@ class CheckinStore:
             return path, result
 
         async with self._lock:
+            self._check_import_allowed()
             return await run_locked_io(restore)

@@ -447,19 +447,37 @@ class ImageToolService:
             checkin_on, _ = await checkin_enabled_for_event(self.plugin, event)
             charging = cost > 0 and checkin_on
             coins = None
+            affordable_count = None
             if charging:
                 wallet = self.plugin.checkin_store
                 if wallet is None:
                     raise ValueError("余额服务暂不可用")
-                profile = await wallet.find_profile(event.get_sender_id())
-                coins = profile.coins if profile is not None else 0
+                snapshot_fn = getattr(wallet, "get_balance_snapshot", None)
+                if callable(snapshot_fn):
+                    coins, held = await snapshot_fn(event.get_sender_id())
+                else:
+                    profile = await wallet.find_profile(event.get_sender_id())
+                    coins = profile.coins if profile is not None else 0
+                    held = 0
+                affordable_count = max(0, coins - held) // cost
+                guidance = (
+                    "当前已有收费取图，预留金币暂不可用。此时再发起收费取图会提示繁忙。"
+                    if held > 0
+                    else "本次查询不预留金币，发送工具会再次检查。"
+                )
+                guidance += "只有用户明确询问时才报告金额或余额。"
+            else:
+                guidance = (
+                    "当前取图免费，不读取余额、不按金币限制数量。无需核对金币即可调用取图工具，"
+                    "仍受数量、频率与内容安全限制。"
+                )
             token_configured = search_opts.pixiv_token_configured
             return {
                 "balance": coins,
                 "charging": charging,
                 "checkin_enabled": checkin_on,
                 "unit_cost": cost if charging else 0,
-                "affordable_count": coins // cost if charging else None,
+                "affordable_count": affordable_count,
                 "max_count": search_opts.max_count,
                 "preferred_source": search_opts.preferred_source,
                 "quality": search_opts.image_quality,
@@ -474,11 +492,7 @@ class ImageToolService:
                     "pixiv_auth_verified": False,
                     "public_query_free": True,
                 },
-                "guidance": (
-                    "仅为当前快照，不预留金币；发送工具会再次检查。不要主动报告金额或余额，只有用户明确询问时才说明。"
-                    if charging
-                    else "当前取图免费，不读取余额、不按金币限制数量；无需核对金币即可调用取图工具，仍受数量、频率与内容安全限制。"
-                ),
+                "guidance": guidance,
             }
 
     async def recent_artworks(self, context, args, *, deadline: float | None = None):

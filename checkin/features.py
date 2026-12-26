@@ -9,7 +9,12 @@ from .models import (
     CheckinUserPreference,
     ThemePurchaseResult,
 )
-from .records import ensure_user, fetch_user_row, row_to_profile
+from .records import (
+    ensure_user,
+    fetch_user_row,
+    insufficient_coins_message,
+    row_to_profile,
+)
 
 
 def find_user_preference(
@@ -198,32 +203,20 @@ def _apply_selected_theme(
     template_version: str,
     date_key: str,
     now: str,
-    total_coins_after: int | None = None,
 ) -> None:
     conn.execute(
         "UPDATE checkin_users SET current_theme_id = ?, updated_at = ? "
         "WHERE user_id = ?",
         (theme_id, now, user_id),
     )
-    if total_coins_after is None:
-        conn.execute(
-            """
-            UPDATE checkin_records
-            SET theme_id = ?, template_version = ?, updated_at = ?
-            WHERE date_key = ? AND user_id = ?
-            """,
-            (theme_id, template_version, now, date_key, user_id),
-        )
-    else:
-        conn.execute(
-            """
-            UPDATE checkin_records
-            SET theme_id = ?, template_version = ?,
-                total_coins_after = ?, updated_at = ?
-            WHERE date_key = ? AND user_id = ?
-            """,
-            (theme_id, template_version, total_coins_after, now, date_key, user_id),
-        )
+    conn.execute(
+        """
+        UPDATE checkin_records
+        SET theme_id = ?, template_version = ?, updated_at = ?
+        WHERE date_key = ? AND user_id = ?
+        """,
+        (theme_id, template_version, now, date_key, user_id),
+    )
 
 
 def purchase_theme(
@@ -234,6 +227,7 @@ def purchase_theme(
     configured_cost: int | None,
     date_key: str,
     now: str,
+    reserved_coins: int = 0,
 ) -> ThemePurchaseResult:
     ensure_user(conn, user_id, now)
     theme_row = conn.execute(
@@ -267,14 +261,15 @@ def purchase_theme(
             "该主题已经购买，已为你切换。",
         )
     coins = int(profile_row["coins"] or 0)
-    if coins < cost:
+    available = max(0, coins - reserved_coins)
+    if available < cost:
         return ThemePurchaseResult(
             False,
             row_to_profile(profile_row),
             theme_id,
             cost,
             False,
-            f"金币不足，需要 {cost}，当前只有 {coins}。",
+            insufficient_coins_message(coins, cost, reserved_coins),
         )
     remaining = coins - cost
     conn.execute(
@@ -293,7 +288,6 @@ def purchase_theme(
         template_version=template_version,
         date_key=date_key,
         now=now,
-        total_coins_after=remaining,
     )
     return ThemePurchaseResult(
         True,

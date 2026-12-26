@@ -291,7 +291,7 @@ def format_checkin_plain_text(result: CheckinResult) -> str:
             f"日期: {record.date_key}",
             f"今日奖励: 金币 +{record.coins_reward}，好感度 +{record.affection_reward:.2f}",
             f"累计签到: {record.total_days_after} 天，连续签到: {record.streak_days_after} 天",
-            f"金币: {record.total_coins_after}，好感度: {record.total_affection_after:.2f}（{level['name']}）",
+            f"签到时金币: {record.total_coins_after}，好感度: {record.total_affection_after:.2f}（{level['name']}）",
             record.greeting or record.note,
         ]
     )
@@ -733,7 +733,7 @@ class CheckinService:
             greeting=content.greeting,
             greeting_source="local",
             secondary_note=content.secondary_note,
-            template_version=record.template_version or "default:1",
+            template_version=record.template_version or get_checkin_theme(record.theme_id).template_version,
         )
         if not allow_ai:
             return local_record
@@ -752,7 +752,7 @@ class CheckinService:
                 greeting_source=source,
                 greeting_attribution=greeting_attribution,
                 secondary_note=content.secondary_note,
-                template_version=record.template_version or "default:1",
+                template_version=local_record.template_version,
             )
         except Exception as exc:
             logger.warning(

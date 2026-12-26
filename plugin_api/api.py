@@ -14,6 +14,7 @@ from typing import Any
 from astrbot.api import logger
 from quart import jsonify, request, send_file
 
+from ..checkin.models import ActiveCoinHoldError
 from ..pixiv.downloader import cleanup, cleanup_delay, pick_image_url_exact
 from ..pixiv.safety import matched_illustration_term, normalize_illust_ids
 from ..group_safety import TERMS_KEY, IDS_KEY
@@ -347,6 +348,8 @@ class PluginWebApi:
                 f"boost_status={before.get('boost_status')}->{member.get('boost_status')}"
             )
             return jsonify({"success": True, "member": member})
+        except ActiveCoinHoldError as exc:
+            return jsonify({"success": False, "error": str(exc)}), 409
         except LookupError as exc:
             return jsonify({"success": False, "error": str(exc)}), 404
         except ValueError as exc:
@@ -659,6 +662,12 @@ class PluginWebApi:
                     "rollback_file": Path(rollback_path).name,
                 }
             )
+        except ActiveCoinHoldError as exc:
+            logger.info(
+                f"{self.log_prefix} 签到数据导入因在途计费被拒绝: "
+                f"error_type={type(exc).__name__}"
+            )
+            return jsonify({"success": False, "error": str(exc)}), 409
         except ValueError as exc:
             logger.info(
                 f"{self.log_prefix} 签到数据导入被拒绝: "

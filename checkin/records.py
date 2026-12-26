@@ -390,8 +390,23 @@ def checkin(
     )
 
 
+def insufficient_coins_message(coins: int, cost: int, reserved_coins: int) -> str:
+    if reserved_coins > 0:
+        return (
+            f"可用金币不足，需要 {cost}，当前可用 {max(0, coins - reserved_coins)}"
+            f"（账面 {coins}，取图预留 {reserved_coins}）。"
+        )
+    return f"金币不足，需要 {cost}，当前只有 {coins}。"
+
+
 def purchase_boost(
-    conn: sqlite3.Connection, *, date_key: str, now: str, user_id: str, days: int
+    conn: sqlite3.Connection,
+    *,
+    date_key: str,
+    now: str,
+    user_id: str,
+    days: int,
+    reserved_coins: int = 0,
 ) -> BoostPurchaseResult:
     ensure_user(conn, user_id, now)
     profile = row_to_profile(fetch_user_row(conn, user_id))
@@ -400,13 +415,14 @@ def purchase_boost(
             False, profile, days, 0, "可购买的加持天数只有 1、3、7 天。"
         )
     cost = BOOST_PRODUCTS[days]
-    if profile.coins < cost:
+    available = max(0, profile.coins - reserved_coins)
+    if available < cost:
         return BoostPurchaseResult(
             success=False,
             profile=profile,
             days=days,
             cost=cost,
-            message=f"金币不足，需要 {cost}，当前只有 {profile.coins}。",
+            message=insufficient_coins_message(profile.coins, cost, reserved_coins),
         )
 
     start_date, until_date = boost_period(profile, date_key, days)
@@ -419,14 +435,6 @@ def purchase_boost(
         WHERE user_id = ?
         """,
         (remaining, start_date.isoformat(), until_date.isoformat(), now, user_id),
-    )
-    conn.execute(
-        """
-        UPDATE checkin_records
-        SET total_coins_after = ?, updated_at = ?
-        WHERE date_key = ? AND user_id = ?
-        """,
-        (remaining, now, date_key, user_id),
     )
     updated = replace(
         profile,
@@ -444,16 +452,22 @@ def purchase_boost(
 
 
 def spend_coins(
-    conn: sqlite3.Connection, *, user_id: str, cost: int, now: str
+    conn: sqlite3.Connection,
+    *,
+    user_id: str,
+    cost: int,
+    now: str,
+    reserved_coins: int = 0,
 ) -> CoinSpendResult:
     ensure_user(conn, user_id, now)
     profile = row_to_profile(fetch_user_row(conn, user_id))
-    if profile.coins < cost:
+    available = max(0, profile.coins - reserved_coins)
+    if available < cost:
         return CoinSpendResult(
             success=False,
             profile=profile,
             cost=cost,
-            message=f"金币不足，需要 {cost}，当前只有 {profile.coins}。",
+            message=insufficient_coins_message(profile.coins, cost, reserved_coins),
         )
     remaining = profile.coins - cost
     conn.execute(
@@ -479,7 +493,7 @@ def add_coins(
         success=True,
         profile=row_to_profile(fetch_user_row(conn, user_id)),
         cost=amount,
-        message="金币已退回",
+        message="金币已入账",
     )
 
 
@@ -496,26 +510,32 @@ def purchase_background_refresh(
     quality: str,
     date_key: str,
     now: str,
+    expected_date_key: str = "",
+    reserved_coins: int = 0,
 ) -> BackgroundRefreshResult:
     profile_row = fetch_user_row(conn, user_id)
+    crossed_midnight = expected_date_key and expected_date_key != date_key
     record_row = fetch_record_row(conn, date_key, user_id)
-    if profile_row is None or record_row is None:
+    if crossed_midnight or profile_row is None or record_row is None:
         profile = (
             row_to_profile(profile_row)
             if profile_row is not None
             else get_or_create_profile(conn, user_id, now=now)
         )
         return BackgroundRefreshResult(
-            False, profile, None, cost, "请先完成今天的签到。"
+            False, profile, None, cost,
+            "已跨天，请确认今天的签到记录后重新刷新背景。" if crossed_midnight
+            else "请先完成今天的签到。",
         )
     profile = row_to_profile(profile_row)
-    if profile.coins < cost:
+    available = max(0, profile.coins - reserved_coins)
+    if available < cost:
         return BackgroundRefreshResult(
             False,
             profile,
             row_to_record(record_row),
             cost,
-            f"金币不足，需要 {cost}，当前只有 {profile.coins}。",
+            insufficient_coins_message(profile.coins, cost, reserved_coins),
         )
     remaining = profile.coins - cost
     conn.execute(
@@ -528,7 +548,7 @@ def purchase_background_refresh(
         SET background_mode = ?, background_source = ?,
             background_illust_id = ?, background_title = ?,
             background_author = ?, background_quality = ?,
-            total_coins_after = ?, updated_at = ?
+            updated_at = ?
         WHERE date_key = ? AND user_id = ?
         """,
         (
@@ -538,7 +558,6 @@ def purchase_background_refresh(
             title,
             author,
             quality,
-            remaining,
             now,
             date_key,
             user_id,
