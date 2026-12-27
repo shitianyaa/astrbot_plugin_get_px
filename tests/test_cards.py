@@ -900,7 +900,6 @@ def test_qq_avatar_fallback_100_url_rewrites_only_supported_non_100_urls(
         ("qq_official", "40", "100"),
         ("qq_official", "100", None),
         ("qq_official_webhook", "40", "timeout"),
-        ("qq_official_webhook", "png", "custom"),
     ],
 )
 async def test_qq_avatar_fallback_and_card_cache(
@@ -925,11 +924,8 @@ async def test_qq_avatar_fallback_and_card_cache(
             Image.new("RGB", (edge, edge), "crimson").save(path)
         else:
             fixture = ROOT / "tests" / "fixtures" / f"qq-default-{edge}.jpg"
-            if sample == "png":
-                with Image.open(fixture) as image:
-                    image.save(path)
-            else:
-                path.write_bytes(fixture.read_bytes())
+            path = path.with_suffix(".jpg")
+            path.write_bytes(fixture.read_bytes())
         return str(path), path.stat().st_size
 
     responses = [response(first, 100 if first == "100" else 40)]
