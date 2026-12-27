@@ -314,7 +314,7 @@
             "description": "签到头像显示",
             "type": "bool",
             "default": true,
-            "hint": "开启后 QQ 平台会尝试在签到卡片中显示用户头像；获取失败时自动使用默认头像。"
+            "hint": "开启后签到卡会显示 QQ 头像。遇到默认企鹅时，对支持切换尺寸的链接重试一次 100 档。仍无法获取时显示昵称首字。"
           },
           "checkin_background_mode": {
             "description": "签到背景模式",

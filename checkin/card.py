@@ -4,7 +4,6 @@ import base64
 import asyncio
 from dataclasses import asdict, dataclass, field, replace
 import time
-from urllib.parse import urlsplit
 from datetime import date
 from functools import lru_cache
 from html import escape
@@ -16,6 +15,7 @@ from astrbot.api.event import AstrMessageEvent
 
 from ..async_utils import run_locked_io
 from ..pixiv.downloader import cleanup
+from .avatar import is_default_qq_avatar, qq_avatar_fallback_url, validate_qq_avatar_url
 from .background import (
     CheckinBackgroundService,
     _checkin_background_mode_label,
@@ -386,41 +386,47 @@ async def inline_online_background(background: _CardBackground) -> _CardBackgrou
     return replace(background, data_url=data_url)
 
 
+def _encode_card_image(
+    path: str, *, max_edge: int = CARD_ARTWORK_MAX_EDGE, avatar: bool = False
+) -> str | None:
+    """校验并内联图片。仅已知默认头像返回 None，损坏图片抛出异常。"""
+    from io import BytesIO
+
+    from PIL import Image as PILImage
+
+    source_bytes = Path(path).read_bytes()
+    with PILImage.open(BytesIO(source_bytes)) as img:
+        width, height = img.size
+        mime_type = PILImage.MIME.get(str(img.format or "").upper(), "")
+        if width <= 0 or height <= 0 or not mime_type.startswith("image/"):
+            raise ValueError("invalid image")
+        img.verify()
+    if avatar and is_default_qq_avatar(source_bytes, (width, height)):
+        return None
+    if (
+        len(source_bytes) <= CARD_ARTWORK_MAX_BYTES
+        and max(width, height) <= max_edge
+    ):
+        data = base64.b64encode(source_bytes).decode("ascii")
+        return f"data:{mime_type};base64,{data}"
+    data, compressed_bytes = _compress_artwork_for_card(
+        source_bytes, max_edge=max_edge
+    )
+    logger.debug(
+        f"{LOG_PREFIX} 签到图片已压缩: "
+        f"original_bytes={len(source_bytes)} "
+        f"compressed_bytes={compressed_bytes} "
+        f"max_edge={max_edge}"
+    )
+    return data
+
+
 def _file_to_data_url(path: str, *, max_edge: int = CARD_ARTWORK_MAX_EDGE) -> str:
     """验证背景并限制内联体积；处理失败时返回空背景。"""
-    if not path:
-        return ""
-    file_path = Path(path)
-    if not file_path.is_file():
+    if not path or not Path(path).is_file():
         return ""
     try:
-        from io import BytesIO
-
-        from PIL import Image as PILImage
-
-        source_bytes = file_path.read_bytes()
-        with PILImage.open(BytesIO(source_bytes)) as img:
-            width, height = img.size
-            mime_type = PILImage.MIME.get(str(img.format or "").upper(), "")
-            if width <= 0 or height <= 0 or not mime_type.startswith("image/"):
-                return ""
-            img.verify()
-        if (
-            len(source_bytes) <= CARD_ARTWORK_MAX_BYTES
-            and max(width, height) <= max_edge
-        ):
-            data = base64.b64encode(source_bytes).decode("ascii")
-            return f"data:{mime_type};base64,{data}"
-        data, compressed_bytes = _compress_artwork_for_card(
-            source_bytes, max_edge=max_edge
-        )
-        logger.debug(
-            f"{LOG_PREFIX} 签到背景图片已压缩: "
-            f"original_bytes={len(source_bytes)} "
-            f"compressed_bytes={compressed_bytes} "
-            f"max_edge={max_edge}"
-        )
-        return data
+        return _encode_card_image(path, max_edge=max_edge) or ""
     except Exception as e:
         logger.warning(
             f"{LOG_PREFIX} 签到背景图片处理失败: "
@@ -519,45 +525,6 @@ def _compress_artwork_for_card(
 # 日历极致档输出 2880×1620，背景按同一上限压缩，避免先缩到卡片尺寸再放大。
 _CALENDAR_ARTWORK_MAX_EDGE = 2880
 
-_ALLOWED_AVATAR_HOSTS = frozenset(
-    {
-        "thirdqq.qlogo.cn",
-        "q.qlogo.cn",
-        "q1.qlogo.cn",
-    }
-)
-
-
-def _validate_qq_official_avatar_url(raw_url: str) -> str:
-    """Validate Tencent QQ official avatar URLs without local DNS probing."""
-    if (
-        not raw_url
-        or "\\" in raw_url
-        or "#" in raw_url
-        or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_url)
-    ):
-        return ""
-    try:
-        parsed = urlsplit(raw_url)
-        port = parsed.port
-    except ValueError:
-        return ""
-    host = (parsed.hostname or "").casefold()
-    # Exact allowlist match also rejects IP literals and suffix/subdomain lookalikes.
-    if (
-        parsed.scheme.lower() != "https"
-        or parsed.username is not None
-        or parsed.password is not None
-        or parsed.fragment
-        or port not in (None, 443)
-        or not parsed.netloc
-        or "@" in parsed.netloc
-        or parsed.netloc.endswith(":")
-        or host not in _ALLOWED_AVATAR_HOSTS
-    ):
-        return ""
-    return raw_url
-
 def _calendar_background_data_url(path: str) -> str:
     return _file_to_data_url(path, max_edge=_CALENDAR_ARTWORK_MAX_EDGE)
 
@@ -630,7 +597,7 @@ class CheckinRenderer:
                 return ""
             if not isinstance(value, str):
                 return ""
-            validated = _validate_qq_official_avatar_url(value)
+            validated = validate_qq_avatar_url(value)
             if value and not validated:
                 logger.debug(
                     f"{LOG_PREFIX} 签到头像地址未通过校验，使用昵称占位: "
@@ -648,28 +615,34 @@ class CheckinRenderer:
         )
 
     async def _download_avatar_data_url(self, inputs: CardRenderInputs) -> str:
-        if not inputs.avatar_source:
+        url = inputs.avatar_source
+        if not url:
             return ""
         downloader = resolve_dep(self.host, "downloader")
-        path = ""
-        try:
-            path, _size = await downloader.download(
-                inputs.avatar_source,
-                timeout=inputs.request_timeout,
-                allow_redirects=False,
+        for attempt in (1, 2):
+            path = ""
+            try:
+                path, _size = await downloader.download(
+                    url, timeout=inputs.request_timeout, allow_redirects=False
+                )
+                avatar = await run_locked_io(_encode_card_image, path, avatar=True)
+            except Exception as exc:
+                logger.warning(
+                    f"{LOG_PREFIX} 签到头像获取失败，使用昵称占位: "
+                    f"attempt={attempt} error_type={type(exc).__name__}"
+                )
+                return ""
+            finally:
+                cleanup(path)
+            if avatar is not None:
+                return avatar
+            if attempt == 2 or not (url := qq_avatar_fallback_url(url)):
+                break
+            logger.info(
+                f"{LOG_PREFIX} 签到头像命中默认企鹅，尝试回退: fallback_size=100"
             )
-            avatar_url = await asyncio.to_thread(_file_to_data_url, path)
-            if not avatar_url:
-                raise ValueError("invalid avatar image")
-            return avatar_url
-        except Exception as exc:
-            logger.warning(
-                f"{LOG_PREFIX} 签到头像获取失败，使用昵称占位: "
-                f"error_type={type(exc).__name__}"
-            )
-            return ""
-        finally:
-            cleanup(path)
+        logger.info(f"{LOG_PREFIX} 签到头像仍为默认企鹅，使用昵称占位: attempt={attempt}")
+        return ""
 
     async def prepare_card_data(
         self,
