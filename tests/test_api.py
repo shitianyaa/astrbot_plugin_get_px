@@ -544,6 +544,37 @@ def upload(client, body):
 
 
 @pytest.mark.asyncio
+async def test_inflight_charge_rejects_adjustment_and_import_before_backup(
+    client, store, tmp_path
+):
+    signed = await store.checkin(user_id="1", username="Alice", bot_name="neko")
+    hold = await store.acquire_image_hold(
+        user_id="1", unit_cost=20, requested_count=1, allow_partial=False
+    )
+    snapshot = await store.export_snapshot()
+    backups = tmp_path / "checkin_backups"
+    update = "/checkin-members/update"
+    payload = dict(user_id="1", coins=19, affection=9.0, total_days=1, streak_days=1)
+    for response in (
+        await client.post(update, json=payload),
+        await upload(client, json.dumps(snapshot).encode()),
+    ):
+        assert response.status_code == 409
+        body = await response.get_json()
+        assert not body["success"] and "取图" in body["error"]
+    assert not list(backups.glob("*.json"))
+    assert await store.find_profile("1") == signed.profile
+    await ok(client.post(update, json={**payload, "coins": 20}))
+    assert await store.get_balance_snapshot("1") == (20, 20)
+    assert await store.get_today_record("1") == signed.record
+    await store.settle_image_hold(user_id="1", owner=hold.owner, actual_cost=20)
+    assert await store.get_balance_snapshot("1") == (0, 0)
+    restored = await ok(upload(client, json.dumps(snapshot).encode()))
+    assert (backups / restored["rollback_file"]).is_file()
+    assert await store.get_today_record("1") == signed.record
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("invalid", [False, True])
 async def test_cancelled_import_finishes_under_lock_before_next_checkin(
     plugin, store, tmp_path, monkeypatch, invalid
@@ -598,6 +629,8 @@ async def test_import_restores_only_checkin_and_writes_rollback(client, plugin, 
     await source.checkin(user_id="new", username="source", bot_name="neko")
     snapshot = await source.export_snapshot()
     assert snapshot["schema_version"] == 7
+    # 旧备份可能已被历史消费改写，恢复时保留原值，不能从当前余额推算。
+    snapshot["records"][0]["total_coins_after"] = 7
     snapshot["schema_version"] = version
     if version == 6:
         snapshot["records"][0].pop("render_tier")
@@ -638,6 +671,7 @@ async def test_import_restores_only_checkin_and_writes_rollback(client, plugin, 
     exported = await store.export_snapshot()
     assert "omnidraw_quota_purchases" not in exported
     assert exported["records"][0]["render_tier"] == "省流量"
+    assert exported["records"][0]["total_coins_after"] == 7
     assert plugin.config["content_dedupe"][IDS_KEY] == []
     assert not await plugin.safety_service.legacy_archives()
 

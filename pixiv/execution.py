@@ -6,12 +6,13 @@ import asyncio
 import time
 import secrets
 from dataclasses import dataclass, field, replace
-from typing import Protocol
 
 from astrbot.api import logger
 from astrbot.api.all import Image, Plain
 from astrbot.api.message_components import Node, Nodes
 
+from ..async_utils import finish_on_cancel
+from .billing import ChargeSession, CoinBillingService, ImageCharge
 from .query import AIOCQHTTP_PLATFORM, MAX_IMAGE_COUNT
 from .delivery import (
     DeliveryNotSubmitted,
@@ -33,25 +34,6 @@ from .recent import summarize_sent_artwork
 from .query import ImageSelection
 from .client import SourceRequest
 
-class WalletProfileProtocol(Protocol):
-    coins: int
-
-
-class WalletSpendResultProtocol(Protocol):
-    success: bool
-    message: str
-    profile: WalletProfileProtocol
-
-
-class WalletProtocol(Protocol):
-    async def find_profile(self, user_id: str) -> WalletProfileProtocol | None: ...
-
-    async def get_profile(self, user_id: str) -> WalletProfileProtocol: ...
-
-    async def spend_coins(
-        self, *, user_id: str, cost: int
-    ) -> WalletSpendResultProtocol: ...
-
 
 @dataclass
 class SearchResult:
@@ -64,6 +46,7 @@ class SearchResult:
     downloaded_count: int = 0
     delivery: dict[str, int] = field(default_factory=dict)
     settlement: str = "not_required"
+    rejection_reason: str = ""
     message: str = ""
     notice: str = ""
     interrupted: bool = False
@@ -101,18 +84,6 @@ def _search_source_label(value: object) -> str:
     return source
 
 
-@dataclass(frozen=True)
-class ImageCharge:
-    """请求开始时确定的有效单价和钱包，贯穿并发保护、预检和结算。"""
-
-    unit_cost: int
-    wallet: WalletProtocol | None
-
-    @property
-    def charging(self) -> bool:
-        return self.unit_cost > 0 and self.wallet is not None
-
-
 class SearchExecution:
     """状态仅属于本次请求，命令与模型工具共用同一执行链。"""
 
@@ -124,6 +95,7 @@ class SearchExecution:
         count_str,
         *,
         charge: ImageCharge,
+        billing: CoinBillingService | None = None,
         tool=False,
         result=None,
         selection_deadline=None,
@@ -136,10 +108,11 @@ class SearchExecution:
         self.event = event
         self.sender_id = str(event.get_sender_id() or "")
         self.charge = charge
+        self.billing = billing if billing is not None else CoinBillingService()
         self.tag = tag
         self.count_str = count_str
         self.tool = tool
-        self.result = result
+        self.result = result if result is not None else SearchResult(1)
         self.selection_deadline = selection_deadline
         self.send_mode = send_mode
         self.selection = selection
@@ -147,11 +120,19 @@ class SearchExecution:
         self.rate_limit_checked = rate_limit_checked
         self.source_request = SourceRequest()
         self.claim_owner = secrets.token_hex(16)
+        self.charge_session: ChargeSession | None = None
+        self.pending_illust_ids: set[str] = set()
+        self.sent_illust_ids: set[str] = set()
+        self.unknown_illust_ids: set[str] = set()
+        self.retained_paths: set[str] = set()
+        self.temp_paths: list[str] = []
+        self.explicit_artwork: bool = False
+        self.downloaded: list[tuple[dict, str, str, int]] = []
 
     async def run(self) -> SearchResult:
-        if not await self._prepare() or not await self._load_candidates():
-            return self.result
         try:
+            if not await self._prepare() or not await self._load_candidates():
+                return self.result
             if not await self._download_images():
                 return self.result
             if not self.downloaded:
@@ -187,28 +168,6 @@ class SearchExecution:
         )
         return checker(user_id) if callable(checker) else 0
 
-    async def _balance_error(self, user_id: str, count: int) -> str:
-        checker = getattr(self.plugin, "p_balance_error", None) or getattr(
-            self.plugin, "_p_balance_error", None
-        )
-        if callable(checker):
-            return await checker(user_id, count, charge=self.charge)
-        cost = self.charge.unit_cost
-        if not user_id or cost <= 0 or count <= 0 or self.charge.wallet is None:
-            return ""
-        try:
-            profile = await self.charge.wallet.get_profile(user_id)
-        except Exception as exc:
-            logger.warning(
-                f"{LOG_PREFIX} /p 金币预检失败，本次免检放行: "
-                f"error_type={type(exc).__name__}"
-            )
-            return ""
-        total = cost * count
-        if profile.coins < total:
-            return f"金币不足，需要 {total}，当前只有 {profile.coins}。"
-        return ""
-
     def _delivery_host(self):
         getter = getattr(self.plugin, "delivery_host", None)
         return getter() if callable(getter) else self.plugin
@@ -220,7 +179,6 @@ class SearchExecution:
             if self.tool and self.selection is not None
             else ImageSelection()
         )
-        self.result = self.result if self.result is not None else SearchResult(1)
         opts = read_search_options(self.plugin)
         self.max_count = opts.max_count
         self.result.max_count = self.max_count
@@ -256,39 +214,9 @@ class SearchExecution:
             self.result.notice = (
                 f"本次请求 {requested_count} 张，插件单次上限为 {self.max_count} 张。"
             )
-        if self.tool and (
-            not self.sender_id or (self.charge.unit_cost > 0 and self.charge.wallet is None)
-        ):
+        if self.tool and not self.sender_id:
             self.result.message = "发图服务暂不可用，本次未执行。"
             return False
-        if self.charge.charging:
-            if self.tool:
-                try:
-                    profile = await self.charge.wallet.find_profile(self.sender_id)
-                    affordable = (
-                        profile.coins if profile is not None else 0
-                    ) // self.charge.unit_cost
-                except Exception as exc:
-                    logger.warning(
-                        f"{LOG_PREFIX} Tool 余额读取失败，请求已拒绝: error_type={type(exc).__name__}"
-                    )
-                    self.result.message = "暂时无法确认可用余额，这次先不取图。"
-                    return False
-                if affordable <= 0:
-                    self.result.message = "现在的金币不够取图，签到后再来吧。"
-                    return False
-                if affordable < self.count:
-                    self.count = affordable
-                    self.result.count = self.count
-                    self.result.count_limits.append("balance")
-                    self.result.notice += (
-                        f"现在的金币只够取 {self.count} 张，这次先取这些。"
-                    )
-            else:
-                balance_error = await self._balance_error(self.sender_id, self.count)
-                if balance_error:
-                    self.result.message = balance_error
-                    return False
         try:
             self.policy = await resolve_content_safety_policy(self.plugin, self.event)
             if self.tag and blocked_query_term(self.tag, self.policy):
@@ -297,6 +225,27 @@ class SearchExecution:
         except RuntimeError:
             self.result.message = "🚫 内容安全服务暂不可用，本次请求已拒绝"
             return False
+        if self.charge.charging:
+            session = await self.billing.begin_image_charge(
+                self.charge,
+                user_id=self.sender_id,
+                requested_count=self.count,
+                allow_partial=self.tool,
+            )
+            self.charge_session = session
+            if not session.allowed:
+                self.count = 0
+                self.result.count = 0
+                self.result.rejection_reason = session.rejection_reason
+                self.result.message = session.rejection_message
+                return False
+            if session.balance_limited:
+                self.count = session.effective_count
+                self.result.count = self.count
+                self.result.count_limits.append("balance")
+                self.result.notice += (
+                    f"现在的金币只够取 {self.count} 张，这次先取这些。"
+                )
         self.timeout_sec = opts.request_timeout
         self.quality = opts.image_quality
         size_limit_mb = opts.auto_downgrade_original_mb
@@ -351,16 +300,10 @@ class SearchExecution:
         except RuntimeError:
             self.result.message = "🚫 内容安全服务暂不可用，本次请求已拒绝"
             return False
-        self.pending_illust_ids: set[str] = set()
-        self.sent_illust_ids: set[str] = set()
-        self.unknown_illust_ids: set[str] = set()
-        self.retained_paths: set[str] = set()
         self.file_transport = (
             self.event.get_platform_name() == AIOCQHTTP_PLATFORM
             and getattr(self.event, "bot", None) is not None
         )
-        self.downloaded: list[tuple[dict, str, str, int]] = []
-        self.temp_paths: list[str] = []
         self.explicit_artwork = (
             self.candidate_stream is not None
             and self.candidate_stream.query.mode == "artwork"
@@ -698,8 +641,33 @@ class SearchExecution:
         self.result.submission_started = any(
             n for state, n in self.result.delivery.items() if state != "failed"
         )
+        # 先按回执固定计费、在途占用和协议端读文件窗口，再写附属记录。
+        if self.charge_session is not None:
+            self.charge_session.mark_delivery(status, ids)
+        keep_pending = status in (DeliveryStatus.ACCEPTED, DeliveryStatus.TIMED_OUT)
+        submitted = status is DeliveryStatus.CONFIRMED or keep_pending
+        if submitted:
+            self.sent_illust_ids.update(ids)
+        if keep_pending or status is DeliveryStatus.UNKNOWN:
+            self.unknown_illust_ids.update(ids)
+            if self.file_transport:
+                self.retained_paths.update(path for _, path, *_ in images)
         for item_id in ids:
             self._target_status(item_id, status.value)
+        # 先保存去重历史，避免摘要或最近作品缓存出错时丢失已确认的发送记录。
+        if submitted:
+            recorder = getattr(self.plugin, "record_image_usage", None) or getattr(
+                self.plugin, "_record_image_usage"
+            )
+            for illust, *_ in images:
+                await recorder(
+                    self.event,
+                    illust,
+                    feature="normal",
+                    user_id=self.sender_id,
+                    keep_pending=keep_pending,
+                    owner=self.claim_owner,
+                )
         if status is not DeliveryStatus.FAILED:
             start_idx = len(self.result.artworks) + 1
             batch_summaries = [
@@ -721,34 +689,6 @@ class SearchExecution:
                         else None
                     ),
                 )
-        if status is DeliveryStatus.UNKNOWN:
-            self._retain_unknown(ids, images)
-        if status in (
-            DeliveryStatus.CONFIRMED,
-            DeliveryStatus.ACCEPTED,
-            DeliveryStatus.TIMED_OUT,
-        ):
-            keep_pending = status in (DeliveryStatus.ACCEPTED, DeliveryStatus.TIMED_OUT)
-            if keep_pending:
-                self.unknown_illust_ids.update(ids)
-            if (
-                status in (DeliveryStatus.ACCEPTED, DeliveryStatus.TIMED_OUT)
-                and self.file_transport
-            ):
-                self.retained_paths.update((path for _, path, *_ in images))
-            self.sent_illust_ids.update(ids)
-            recorder = getattr(self.plugin, "record_image_usage", None) or getattr(
-                self.plugin, "_record_image_usage"
-            )
-            for illust, *_ in images:
-                await recorder(
-                    self.event,
-                    illust,
-                    feature="normal",
-                    user_id=self.sender_id,
-                    keep_pending=keep_pending,
-                    owner=self.claim_owner,
-                )
 
     def _retain_unknown(self, ids, images):
         self.unknown_illust_ids.update(ids)
@@ -759,94 +699,80 @@ class SearchExecution:
 
     async def _finish(self):
         """等待结算清理完成，重复取消也不跳过收尾。"""
-        # 结算与文件清理必须完成；重复取消不应跳过收尾。
-        cleanup_task = asyncio.create_task(self._settle_and_cleanup())
-        cancelled = False
-        while True:
-            try:
-                await asyncio.shield(cleanup_task)
-                break
-            except asyncio.CancelledError:
-                self.result.interrupted = True
-                cancelled = True
-                if cleanup_task.cancelled():
-                    raise
-        if cancelled:
-            raise asyncio.CancelledError
-        for target in self.result.targets:
-            if target["status"] == "candidate":
-                target["status"] = "not_submitted"
+        try:
+            await finish_on_cancel(self._settle_and_cleanup())
+        except asyncio.CancelledError:
+            self.result.interrupted = True
+            raise
+        finally:
+            for target in self.result.targets:
+                if target["status"] == "candidate":
+                    target["status"] = "not_submitted"
 
     async def _settle_and_cleanup(self):
         """按提交结果结算，保留送达未知的文件和去重占用。"""
         try:
-            if self.charge.charging and self.sent_illust_ids:
-                total_cost = self.charge.unit_cost * len(self.sent_illust_ids)
-                self.result.settlement = "unknown"
-                try:
-                    result = await self.charge.wallet.spend_coins(
-                        user_id=self.sender_id, cost=total_cost
-                    )
-                    if not result.success:
-                        self.result.settlement = "failed"
-                        if self.tool:
-                            self.result.message = "图片发送已尝试，但金币结算未完成，请联系管理员核对；不要重复取图。"
-                        logger.warning(
-                            f"{LOG_PREFIX} /p 金币结算未完成: sent_count={len(self.sent_illust_ids)} cost={total_cost} result_message={result.message}"
+            if self.charge_session is not None:
+                settlement = await self.charge_session.finish()
+                self.result.settlement = settlement.status
+                if settlement.status == "failed":
+                    if self.tool:
+                        self.result.message = (
+                            "图片发送已尝试，但金币结算未完成，请联系管理员核对；不要重复取图。"
                         )
+                    logger.warning(
+                        f"{LOG_PREFIX} /p 金币结算未完成: "
+                        f"sent_count={settlement.sent_count} cost={settlement.cost} "
+                        f"result_message={settlement.message}"
+                    )
+                    if not self.tool:
                         try:
-                            if not self.tool:
-                                await self.event.send(
-                                    self.event.plain_result(
-                                        f"⚠️ 金币结算未完成：{result.message}"
-                                    )
+                            await self.event.send(
+                                self.event.plain_result(
+                                    f"⚠️ 金币结算未完成：{settlement.message}"
                                 )
+                            )
                         except Exception as exc:
                             logger.warning(
                                 f"{LOG_PREFIX} 发送金币结算警告失败: error_type={type(exc).__name__}"
                             )
-                    else:
-                        self.result.settlement = "completed"
-                        after = result.profile.coins // self.charge.unit_cost
-                        before = (result.profile.coins + total_cost) // self.charge.unit_cost
-                        if (
-                            self.tool
-                            and (not self.result.notice)
-                            and (before > 2)
-                            and (after <= 2)
-                        ):
-                            self.result.notice = (
-                                "剩下的金币快不够取图了，记得签到补充一下。"
-                            )
-                        logger.info(
-                            f"{LOG_PREFIX} /p 金币结算: sent_count={len(self.sent_illust_ids)} cost={total_cost}"
+                elif settlement.status == "completed":
+                    if (
+                        self.tool
+                        and (not self.result.notice)
+                        and settlement.low_balance_crossed
+                    ):
+                        self.result.notice = (
+                            "剩下的金币快不够取图了，记得签到补充一下。"
                         )
+                    logger.info(
+                        f"{LOG_PREFIX} /p 金币结算: "
+                        f"sent_count={settlement.sent_count} cost={settlement.cost}"
+                    )
+                    if not self.tool:
                         try:
-                            if not self.tool:
-                                await self.event.send(
-                                    self.event.plain_result(
-                                        f"💰 本次发图消耗 {total_cost} 金币（{len(self.sent_illust_ids)} 张），余额 {result.profile.coins}。"
-                                    )
+                            await self.event.send(
+                                self.event.plain_result(
+                                    f"💰 本次发图消耗 {settlement.cost} 金币"
+                                    f"（{settlement.sent_count} 张），余额 {settlement.remaining_coins}。"
                                 )
+                            )
                         except Exception as exc:
                             logger.warning(
                                 f"{LOG_PREFIX} 发送金币结算提醒失败: error_type={type(exc).__name__}"
                             )
-                except Exception as exc:
-                    if self.tool:
-                        self.result.message = (
-                            "金币结算状态暂时无法确认，请联系管理员核对；不要重复取图。"
-                        )
-                    logger.warning(
-                        f"{LOG_PREFIX} /p 金币结算调用异常，扣费状态待核对: error_type={type(exc).__name__}"
+                elif settlement.status == "unknown":
+                    self.result.message = (
+                        "金币结算状态暂时无法确认，请联系管理员核对，不要重复取图。"
                     )
         finally:
-            downloader = self._downloader()
-            for p in self.temp_paths:
-                if p in self.retained_paths:
-                    downloader.defer_cleanup(p)
-                else:
-                    cleanup(p)
+            if self.temp_paths:
+                downloader = self._downloader()
+                for p in self.temp_paths:
+                    if p in self.retained_paths:
+                        downloader.defer_cleanup(p)
+                    else:
+                        cleanup(p)
             image_index = self._image_index()
             if self.pending_illust_ids and image_index is not None:
                 releasable = self.pending_illust_ids - self.unknown_illust_ids

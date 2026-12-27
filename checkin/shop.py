@@ -28,6 +28,7 @@ from .models import (
     normalize_checkin_render_tier,
     resolve_checkin_theme,
 )
+from .records import insufficient_coins_message
 from .rules import boost_status_text
 from .store import CheckinStore
 
@@ -237,9 +238,16 @@ class CheckinShopService:
             return "请先完成今天的签到，再更新背景"
         opts = read_checkin_options(self.host)
         cost = render_opts.background_refresh_cost
-        profile = await store.get_profile(user_id)
-        if profile.coins < cost:
-            return f"金币不足，需要 {cost}，当前只有 {profile.coins}。"
+        if cost > 0:
+            try:
+                coins, held = await store.get_balance_snapshot(user_id)
+            except Exception as exc:
+                logger.warning(
+                    f"{LOG_PREFIX} 刷新背景余额读取失败: error_type={type(exc).__name__}"
+                )
+                return "暂时无法确认可用余额，本次不刷新背景。"
+            if coins - held < cost:
+                return insufficient_coins_message(coins, cost, held)
 
         background: CardBackground | None = None
         claim_held = False
@@ -288,6 +296,7 @@ class CheckinShopService:
                     title=background.title,
                     author=background.author,
                     quality=background.quality,
+                    expected_date_key=record.date_key,
                 )
             except asyncio.CancelledError:
                 # SQLite 工作线程可能已提交。只认已落库的新作品，不重试扣费或发送。

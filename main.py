@@ -61,6 +61,7 @@ from .checkin.models import DEFAULT_CHECKIN_RENDER_TIER
 from .checkin.schema import upgrade_image_index_schema
 from .checkin.shop import CheckinShopService
 from .pixiv import PixivCommandService, PixivSafetyEvaluator, PixivSearchService
+from .pixiv.billing import CoinBillingService
 from .pixiv.client import LoliconClient, PixivClient
 from .pixiv.delivery import OneBotDiagnostics
 from .pixiv.downloader import ImageDownloader
@@ -78,12 +79,12 @@ from .plugin_api.settings import CHECKIN_SECTIONS, migrate_checkin_sections
 
 LOG_PREFIX = "[GetPx]"
 PLUGIN_NAME = "astrbot_plugin_get_px"
-PLUGIN_VERSION = "v4.2.0"
+PLUGIN_VERSION = "v4.3.0"
 WEB_INTERNAL_ERROR_MESSAGE = "服务内部错误，请稍后重试"
 
 CHECKIN_REGEX_PATTERN = r"^(?!/)签到$"
 CHECKIN_HELP_IMAGE = (
-    Path(__file__).resolve().parent / "assets" / "checkin_help_v4.1.png"
+    Path(__file__).resolve().parent / "assets" / "checkin_help.png"
 )
 
 
@@ -165,6 +166,7 @@ class ServiceBindings:
     plugin_web_api: PluginWebApi
     image_tools: ImageToolService | None
     pixiv_safety: PixivSafetyEvaluator
+    pixiv_billing: CoinBillingService
     pixiv_search: PixivSearchService
     pixiv_commands: PixivCommandService
     checkin_renderer: CheckinRenderer
@@ -207,8 +209,8 @@ class GetPxPlugin(Star):
         self._checkin_flow_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
             weakref.WeakValueDictionary()
         )
-        self._paid_image_users: set[str] = set()
         self._pixiv_safety: PixivSafetyEvaluator | None = None
+        self._pixiv_billing: CoinBillingService | None = None
         self._pixiv_search: PixivSearchService | None = None
         self._pixiv_commands: PixivCommandService | None = None
         self._checkin_renderer: CheckinRenderer | None = None
@@ -226,10 +228,12 @@ class GetPxPlugin(Star):
                 safety_service_getter=lambda: self.safety_service,
                 image_index_getter=lambda: self.image_index,
             )
+        if self._pixiv_billing is None:
+            self._pixiv_billing = CoinBillingService()
         if self._pixiv_search is None:
             self._pixiv_search = PixivSearchService.from_plugin(
                 self,
-                paid_image_users=self._paid_image_users,
+                billing=self._pixiv_billing,
                 safety_evaluator=self._pixiv_safety,
             )
         if self._pixiv_commands is None:
@@ -275,6 +279,7 @@ class GetPxPlugin(Star):
             plugin_web_api=self.plugin_web_api,
             image_tools=self.image_tools,
             pixiv_safety=self._pixiv_safety,
+            pixiv_billing=self._pixiv_billing,
             pixiv_search=self._pixiv_search,
             pixiv_commands=self._pixiv_commands,
             checkin_renderer=self._checkin_renderer,
@@ -461,6 +466,8 @@ class GetPxPlugin(Star):
                     f"error_type={type(exc).__name__}"
                 )
 
+        if self._pixiv_search is not None:
+            await release("pixiv_search", self._pixiv_search)
         if self.image_tools is not None:
             await release("image_tools", self.image_tools)
             self.image_tools = None
@@ -481,7 +488,6 @@ class GetPxPlugin(Star):
         self._last_request.clear()
         self.recent_artworks.clear()
         self._checkin_flow_locks.clear()
-        self._paid_image_users.clear()
         if self.image_index is not None:
             await release("image_index", self.image_index)
         self.image_index = None
@@ -490,6 +496,7 @@ class GetPxPlugin(Star):
         self.holiday_calendar = None
         self.data_dir = None
         self._pixiv_safety = None
+        self._pixiv_billing = None
         self._pixiv_search = None
         self._pixiv_commands = None
         self._checkin_renderer = None

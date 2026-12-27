@@ -54,6 +54,7 @@ def test_self_contained_css_and_woff2(theme):
         html = get_checkin_calendar_template()
     else:
         html = get_checkin_card_template(theme)
+        assert "签到时金币" in html and "{{ coins_total }}" in html
         assert CHECKIN_THEMES[theme].preview_path(ROOT).is_file()
     assert "<style" in html and "@font-face" in html
     assert not re.search(r"https?://|@import|__CHECKIN_.*?__", html)
@@ -62,6 +63,30 @@ def test_self_contained_css_and_woff2(theme):
     for encoded in fonts:
         font = base64.b64decode(encoded, validate=True)
         assert font.startswith(b"wOF2") and int.from_bytes(font[8:12], "big") == len(font)
+
+
+@pytest.mark.asyncio
+async def test_daily_card_and_text_keep_reward_snapshot_after_spending(
+    plugin, store, daily_event
+):
+    service = plugin.services.checkin_service
+    initial = await service.run_checkin(daily_event())
+    balance = initial.profile.coins
+    assert plugin.html_render.await_args.args[1]["coins_total"] == balance
+    await store.spend_coins(user_id="10001", cost=10)
+    repeated = await service.run_checkin(daily_event())
+    assert repeated.profile.coins == balance - 10
+    plugin.html_render.assert_awaited_once()
+    await store.purchase_theme(user_id="10001", theme_id="red", cost=1)
+    redrawn = await service.run_checkin(daily_event())
+    assert redrawn.profile.coins == balance - 11
+    assert plugin.html_render.await_count == 2
+    assert plugin.html_render.await_args.args[1]["coins_total"] == balance
+    plugin.checkin_cache = None
+    plugin.wire_services()
+    text = await service.run_checkin(daily_event())
+    assert f"签到时金币: {balance}，" in text.message
+    assert text.profile.coins == balance - 11
 
 
 def test_theme_aliases_and_shared_template_layout(monkeypatch, tmp_path):
@@ -89,11 +114,11 @@ def test_theme_aliases_and_shared_template_layout(monkeypatch, tmp_path):
 
 
 def test_help_asset_decodes():
-    path = ROOT / "assets/checkin_help_v4.1.png"
+    path = ROOT / "assets/checkin_help.png"
     assert path.is_file()
     with Image.open(path) as image:
         image.load()
-        assert image.format == "PNG" and image.width == 1440 and image.mode == "RGB"
+        assert image.format == "PNG" and image.width == 1120 and image.mode == "RGB"
 
 
 @pytest.mark.asyncio
@@ -811,3 +836,155 @@ async def test_qq_official_avatar_download_or_verify_failure_falls_back_cleanly(
     assert "Referer" not in session.get.call_args.kwargs["headers"]
     assert not list(dl_dir.iterdir())
     assert logged and all(avatar_url not in msg and "secret-avatar" not in msg for msg in logged)
+
+
+@pytest.mark.parametrize(
+    "source_url,expected_fallback",
+    [
+        (
+            "https://q1.qlogo.cn/g?b=qq&nk=10001&s=640",
+            "https://q1.qlogo.cn/g?b=qq&nk=10001&s=100",
+        ),
+        (
+            "https://q1.qlogo.cn:443/g?b=qq&nk=10001&s=140",
+            "https://q1.qlogo.cn:443/g?b=qq&nk=10001&s=100",
+        ),
+        (
+            "https://q.qlogo.cn/qqapp/12345/openid-abc/640",
+            "https://q.qlogo.cn/qqapp/12345/openid-abc/100",
+        ),
+        (
+            "https://thirdqq.qlogo.cn/ek_qqapp/12345/openid-abc/0?t=9",
+            "https://thirdqq.qlogo.cn/ek_qqapp/12345/openid-abc/100?t=9",
+        ),
+        (
+            "https://thirdqq.qlogo.cn/bqqthird?key=abc%2Bdef==&s=640",
+            "https://thirdqq.qlogo.cn/bqqthird?key=abc%2Bdef==&s=100",
+        ),
+        (
+            "https://q.qlogo.cn/headimg_dl?dst_uin=10001&spec=640",
+            "https://q.qlogo.cn/headimg_dl?dst_uin=10001&spec=100",
+        ),
+        (
+            "https://thirdqq.qlogo.cn/ek_qqapp/token/40?t=9",
+            "https://thirdqq.qlogo.cn/ek_qqapp/token/100?t=9",
+        ),
+        ("https://thirdqq.qlogo.cn/ek_qqapp/token/100", ""),
+        ("https://q.qlogo.cn/qqapp/123//openid/640", ""),
+        ("https://q.qlogo.cn/qqapp/token/640", ""),
+        ("https://q1.qlogo.cn/g?s=640&%73=140", ""),
+        ("https://q1.qlogo.cn/g?s&s=640", ""),
+        ("https://q1.qlogo.cn/g?b=qq&nk=10001&s=100", ""),
+        ("https://thirdqq.qlogo.cn/qqapp/12345/openid-abc/100", ""),
+        ("https://thirdqq.qlogo.cn/qqapp/12345/openid-abc/640/", ""),
+        ("https://q1.qlogo.cn/g?b=qq&nk=10001&s=640&s=140", ""),
+        ("https://thirdqq.qlogo.cn/custom/avatar.jpg", ""),
+        ("https://evil.example.com/qqapp/12345/openid-abc/640", ""),
+    ],
+)
+def test_qq_avatar_fallback_100_url_rewrites_only_supported_non_100_urls(
+    source_url, expected_fallback
+):
+    from astrbot_plugin_get_px.checkin.avatar import qq_avatar_fallback_url
+
+    assert qq_avatar_fallback_url(source_url) == expected_fallback
+
+
+# 腾讯 q1.qlogo.cn/g?b=qq&nk=0 的 s=640 与 s=100 原始响应，不含用户头像。
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "platform,first,second",
+    [
+        ("aiocqhttp", "custom", None),
+        ("aiocqhttp", "40", "custom"),
+        ("qq_official", "40", "100"),
+        ("qq_official", "100", None),
+        ("qq_official_webhook", "40", "timeout"),
+    ],
+)
+async def test_qq_avatar_fallback_and_card_cache(
+    plugin, event_factory, signed, tmp_path, monkeypatch, platform, first, second
+):
+    from astrbot_plugin_get_px.checkin import card
+
+    renderer = plugin.services.checkin_renderer
+    event = event_factory(user="10001")
+    source = "https://q1.qlogo.cn/g?b=qq&nk=10001&s=640"
+    if platform != "aiocqhttp":
+        size = "100" if first == "100" else "40"
+        source = f"https://thirdqq.qlogo.cn/ek_qqapp/secret-token/{size}"
+        event.get_platform_name = lambda: platform
+        event.set_extra("sender_avatar", source)
+
+    def response(sample, edge):
+        if sample == "timeout":
+            return TimeoutError(source)
+        path = tmp_path / f"avatar-{edge}.png"
+        if sample == "custom":
+            Image.new("RGB", (edge, edge), "crimson").save(path)
+        else:
+            fixture = ROOT / "tests" / "fixtures" / f"qq-default-{edge}.jpg"
+            path = path.with_suffix(".jpg")
+            path.write_bytes(fixture.read_bytes())
+        return str(path), path.stat().st_size
+
+    responses = [response(first, 100 if first == "100" else 40)]
+    expected_urls = [source]
+    if second:
+        responses.append(response(second, 100))
+        expected_urls.append(source.replace("s=640", "s=100").replace("/40", "/100"))
+    download = plugin.downloader.download = AsyncMock(side_effect=responses)
+    plugin.html_render = AsyncMock(return_value=str(jpeg(tmp_path / "rendered.jpg")))
+    logs = []
+    for level in ("info", "warning"):
+        monkeypatch.setattr(card.logger, level, lambda msg, *a, **kw: logs.append(str(msg)))
+    args = dict(profile=signed.profile, record=signed.record, background=None, bot_name="neko")
+    await renderer.render_card_with_fallback(
+        event, **args, preferred_tier="省流量", cache=plugin.checkin_cache
+    )
+    assert [c.args[0] for c in download.await_args_list] == expected_urls
+    assert all(c.kwargs["allow_redirects"] is False for c in download.await_args_list)
+    assert not list(tmp_path.glob("avatar-*"))
+    assert logs and all("secret-token" not in msg for msg in logs)
+    recovered = "custom" in (first, second)
+    data = plugin.html_render.await_args.args[1]
+    if recovered:
+        assert data["avatar_url"].startswith("data:image/png;base64,")
+    else:
+        assert data["avatar_url"] == "" and data["avatar_initial"] == "A"
+    for source_event, hit in [(event, recovered), (_qq_official_event(event_factory), not recovered)]:
+        key = renderer.card_cache_key(source_event, **args, render_tier="省流量")
+        assert (plugin.checkin_cache.get(signed.record.date_key, key) is not None) == hit
+
+
+@pytest.mark.asyncio
+async def test_avatar_cancellation_waits_for_reader_before_cleanup(
+    plugin, event_factory, signed, tmp_path, monkeypatch
+):
+    path = jpeg(tmp_path / "avatar.jpg", (40, 40))
+    plugin.downloader.download = AsyncMock(return_value=(str(path), path.stat().st_size))
+    started, release = threading.Event(), threading.Event()
+    read_bytes = Path.read_bytes
+    observed = []
+
+    def read(self):
+        if self == path:
+            started.set()
+            release.wait(5)
+            observed.append(self.exists())
+        return read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", read)
+    task = asyncio.create_task(plugin.services.checkin_renderer.prepare_card_data(
+        event_factory(user="10001"), profile=signed.profile,
+        record=signed.record, background=None, bot_name="neko",
+    ))
+    try:
+        assert await asyncio.to_thread(started.wait, 3)
+        task.cancel()
+        await asyncio.sleep(0)
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert observed == [True] and not path.exists()

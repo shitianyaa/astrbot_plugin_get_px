@@ -2,7 +2,8 @@
 
 import asyncio
 import sqlite3
-from contextlib import closing
+import threading
+from contextlib import asynccontextmanager, closing
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -10,7 +11,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from PIL import Image
 
-from astrbot_plugin_get_px.checkin import BOOST_PRODUCTS, CheckinStore
+from astrbot_plugin_get_px.checkin import BOOST_PRODUCTS, ActiveCoinHoldError, CheckinStore, records
 from astrbot_plugin_get_px.checkin.rules import CheckinRewardSettings, calculate_checkin_reward
 from astrbot_plugin_get_px.checkin.models import CHECKIN_THEMES
 from astrbot_plugin_get_px.pixiv.client import PixivPage
@@ -113,20 +114,20 @@ async def test_grouped_settings_cap_streak_and_persist_milestone(plugin, event_f
     assert (await sign(store)).record.note == result.record.note
 
 
-async def test_spend_and_refund_new_user_also_owns_default_theme(store):
+async def test_concurrent_spending_and_credit_preserve_default_theme(store):
     credit = await store.add_coins(user_id="new", amount=40)
     assert credit.success and credit.profile.coins == 40
     assert await store.list_owned_theme_ids("new") == ("default",)
     spends = await asyncio.gather(*(store.spend_coins(user_id="new", cost=30) for _ in range(2)))
     assert sum(s.success for s in spends) == 1
     assert (await store.find_profile("new")).coins == 10
-    refund = await store.add_coins(user_id="new", amount=30)
-    assert refund.cost == 30 and refund.profile.coins == 40
+    credit = await store.add_coins(user_id="new", amount=30)
+    assert credit.cost == 30 and credit.profile.coins == 40
     assert await store.list_owned_theme_ids("new") == ("default",)
 
 
 @pytest.mark.parametrize("amount", [0, -1, True, 1.5])
-async def test_invalid_refund_creates_no_profile(store, amount):
+async def test_invalid_credit_creates_no_profile(store, amount):
     with pytest.raises(ValueError):
         await store.add_coins(user_id="new", amount=amount)
     assert await store.find_profile("new") is None
@@ -134,14 +135,11 @@ async def test_invalid_refund_creates_no_profile(store, amount):
 
 @pytest.mark.parametrize("days", [1, 3, 7])
 @pytest.mark.parametrize("signed", [False, True])
-async def test_boost_uses_single_transaction_and_correct_start(store, monkeypatch, days, signed):
+async def test_boost_charges_once_and_preserves_daily_record(store, days, signed):
     if signed:
-        await sign(store)
+        original = (await sign(store)).record
     before = await store.add_coins(user_id="10001", amount=BOOST_PRODUCTS[days])
-    connect = Mock(wraps=store._connect)
-    monkeypatch.setattr(store, "_connect", connect)
     purchase = await store.purchase_boost(user_id="10001", days=days)
-    connect.assert_called_once_with()
     assert purchase.success and purchase.cost == BOOST_PRODUCTS[days]
     assert purchase.profile.coins == before.profile.coins - purchase.cost
     start = 25 if signed else 24
@@ -149,23 +147,24 @@ async def test_boost_uses_single_transaction_and_correct_start(store, monkeypatc
     assert purchase.profile == await store.find_profile("10001")
     if signed:
         record = await store.get_today_record("10001")
-        assert record.total_coins_after == purchase.profile.coins and not record.boost_active
+        assert record == original and not record.boost_active
     store.date_key = purchase.profile.boost_start_date
     assert (await sign(store)).record.boost_active
 
 
-async def test_boost_second_write_failure_rolls_back_wallet_and_dates(store):
-    await store.add_coins(user_id="10001", amount=BOOST_PRODUCTS[3])
+async def test_theme_grant_failure_rolls_back_wallet_and_ownership(store):
     before = await sign(store)
     with closing(store._connect()) as conn:
         conn.execute("""
-            CREATE TRIGGER fail_record BEFORE UPDATE ON checkin_records
-            BEGIN SELECT RAISE(ABORT, 'record failure'); END
+            CREATE TRIGGER fail_grant BEFORE INSERT ON checkin_user_themes
+            WHEN NEW.theme_id = 'blue'
+            BEGIN SELECT RAISE(ABORT, 'grant failure'); END
         """)
         conn.commit()
-    with pytest.raises(sqlite3.IntegrityError, match="record failure"):
-        await store.purchase_boost(user_id="10001", days=3)
+    with pytest.raises(sqlite3.IntegrityError, match="grant failure"):
+        await store.purchase_theme(user_id="10001", theme_id="blue", cost=1)
     assert await store.find_profile("10001") == before.profile
+    assert await store.list_owned_theme_ids("10001") == ("default",)
     assert await store.get_today_record("10001") == before.record
 
 
@@ -182,7 +181,7 @@ async def test_theme_requires_ownership_even_if_free(store, price):
     again = await store.purchase_theme(user_id="10001", theme_id="blue", cost=price)
     assert again.already_owned
     record = await store.get_today_record("10001")
-    assert record.total_coins_after == first.profile.coins
+    assert record.total_coins_after == before.record.total_coins_after
     assert record.template_version == CHECKIN_THEMES["blue"].template_version
     assert record.theme_id == "blue"
     assert (await store.find_user_preference("10001")).current_theme_id == "blue"
@@ -285,6 +284,148 @@ async def test_checkin_serializes_delivery_and_reuses_unconfirmed_card(
     plugin.downloader.download_for_send.assert_awaited_once()
 
 
+async def test_hold_token_bound_to_user_and_order_and_capped_by_reservation(store):
+    user = "10001"
+    params = dict(user_id=user, unit_cost=20, requested_count=3, allow_partial=True)
+    assert (await store.acquire_image_hold(**params)).status == "insufficient"
+    assert await store.find_profile(user) is None
+    await store.add_coins(user_id=user, amount=45)
+    hold = await store.acquire_image_hold(**params)
+    assert (hold.reserved_count, hold.reserved_coins, hold.available) == (2, 40, 5)
+    assert (await store.acquire_image_hold(**params)).status == "busy"
+    for uid, token, cost in [
+        ("other", hold.owner, 20), (user, "stale", 20), (user, hold.owner, 41),
+        (user, hold.owner, True), (user, hold.owner, -1),
+    ]:
+        with pytest.raises(ValueError):
+            await store.settle_image_hold(user_id=uid, owner=token, actual_cost=cost)
+        assert await store.get_balance_snapshot(user) == (45, 40)
+    await store.settle_image_hold(user_id=user, owner=hold.owner, actual_cost=20)
+    next_hold = await store.acquire_image_hold(**params)
+    assert not await store.release_image_hold(user_id=user, owner=hold.owner)
+    with pytest.raises(ValueError):
+        await store.settle_image_hold(user_id=user, owner=hold.owner, actual_cost=20)
+    assert await store.get_balance_snapshot(user) == (25, 20)
+    await store.settle_image_hold(user_id=user, owner=next_hold.owner, actual_cost=0)
+    assert await store.get_balance_snapshot(user) == (25, 0)
+
+
+async def test_hold_protects_all_purchases_and_allows_spending_exact_remainder(store):
+    checked = await sign(store)
+    user = checked.profile.user_id
+    await store.add_coins(user_id=user, amount=200)
+    params = dict(user_id=user, unit_cost=200, requested_count=1, allow_partial=False)
+    hold = await store.acquire_image_hold(**params)
+    available = checked.profile.coins
+    assert not (await store.purchase_boost(user_id=user, days=1)).success
+    assert not (await store.spend_coins(user_id=user, cost=available + 1)).success
+    denied = await store.purchase_theme(user_id=user, theme_id="red", cost=available + 1)
+    assert not denied.success and "预留" in denied.message
+    refresh = await store.purchase_background_refresh(
+        user_id=user, cost=available + 1, mode="pixiv_daily", source="day",
+        illust_id="42", title="test", author="A",
+    )
+    assert not refresh.success and refresh.record == checked.record
+    assert (await store.purchase_theme(user_id=user, theme_id="blue", cost=available)).success
+    assert (await store.purchase_theme(user_id=user, theme_id="blue", cost=999)).already_owned
+    assert (await store.purchase_theme(user_id=user, theme_id="red", cost=0)).success
+    assert await store.get_balance_snapshot(user) == (200, 200)
+    assert (await store.settle_image_hold(user_id=user, owner=hold.owner, actual_cost=200)).success
+    assert await store.get_balance_snapshot(user) == (0, 0)
+    assert (await store.get_today_record(user)).total_coins_after == available
+
+
+@asynccontextmanager
+async def pause_wallet_io(monkeypatch, operation, request):
+    """让真实 SQLite 操作在返回到调用方前暂停，以便安排并发请求。"""
+    entered, resume = threading.Event(), threading.Event()
+    original = getattr(records, operation)
+
+    def pause(*args, **kwargs):
+        result = original(*args, **kwargs)
+        entered.set()
+        assert resume.wait(5)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(records, operation, pause)
+        task = asyncio.create_task(request)
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            yield task
+        finally:
+            resume.set()
+
+
+@pytest.mark.parametrize("hold_first", [True, False])
+async def test_hold_and_purchase_serialize_across_stores(store, tmp_path, monkeypatch, hold_first):
+    other = CheckinStore(tmp_path)
+    await store.add_coins(user_id="u", amount=250)
+
+    def reserve():
+        return store.acquire_image_hold(
+            user_id="u", unit_cost=20, requested_count=3, allow_partial=False
+        )
+
+    def purchase():
+        return other.purchase_boost(user_id="u", days=1)
+
+    first, second = (reserve, purchase) if hold_first else (purchase, reserve)
+    operation = "find_profile" if hold_first else "purchase_boost"
+    async with pause_wallet_io(monkeypatch, operation, first()) as task:
+        waiting = asyncio.create_task(second())
+        await asyncio.sleep(0)
+        assert not waiting.done()
+    results = await asyncio.wait_for(asyncio.gather(task, waiting), 5)
+    hold, bought = results if hold_first else reversed(results)
+    if hold_first:
+        assert hold.status == "acquired" and not bought.success
+        with pytest.raises(ActiveCoinHoldError):
+            await other.import_snapshot(await other.export_snapshot())
+        await store.settle_image_hold(user_id="u", owner=hold.owner, actual_cost=60)
+    else:
+        assert bought.success and hold.status == "insufficient"
+    assert await other.get_balance_snapshot("u") == (190 if hold_first else 50, 0)
+
+
+async def test_cancelled_sql_keeps_hold_until_worker_exits(store, monkeypatch):
+    await store.add_coins(user_id="u", amount=50)
+    hold = await store.acquire_image_hold(
+        user_id="u", unit_cost=20, requested_count=2, allow_partial=False
+    )
+    debit = store.settle_image_hold(user_id="u", owner=hold.owner, actual_cost=20)
+    async with pause_wallet_io(monkeypatch, "spend_coins", debit) as task:
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        read = asyncio.create_task(store.get_balance_snapshot("u"))
+        await asyncio.sleep(0)
+        assert not read.done() and not task.done() and store.has_active_image_hold("u")
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert await asyncio.wait_for(read, 3) == (30, 0)
+
+
+async def test_refresh_rechecks_date_after_lock_wait(store, monkeypatch):
+    first = await sign(store)
+    store.date_key = "2026-06-25"
+    second = await sign(store)
+    store.date_key = first.record.date_key
+    async with pause_wallet_io(monkeypatch, "find_profile", store.find_profile("10001")) as read:
+        refresh = asyncio.create_task(store.purchase_background_refresh(
+            user_id="10001", cost=1, mode="pixiv_daily", source="day",
+            illust_id="42", title="test", author="A", expected_date_key=first.record.date_key,
+        ))
+        await asyncio.sleep(0)
+        store.date_key = second.record.date_key
+    _, result = await asyncio.wait_for(asyncio.gather(read, refresh), 5)
+    assert not result.success and "跨天" in result.message
+    assert await store.find_profile("10001") == second.profile
+    assert await store.get_today_record("10001") == second.record
+    store.date_key = first.record.date_key
+    assert await store.get_today_record("10001") == first.record
+
+
 async def test_paid_refresh_is_atomic_with_daily_record(store):
     details = dict(
         user_id="10001",
@@ -303,7 +444,8 @@ async def test_paid_refresh_is_atomic_with_daily_record(store):
     purchase = await store.purchase_background_refresh(**details)
     assert purchase.success and purchase.record == await store.get_today_record("10001")
     assert purchase.profile.coins == checked.profile.coins - 10
-    assert purchase.record.total_coins_after == purchase.profile.coins
+    assert f"当前余额 {purchase.profile.coins}" in purchase.message
+    assert purchase.record.total_coins_after == checked.record.total_coins_after
     assert purchase.record.background_illust_id == "445566"
 
 
@@ -381,6 +523,38 @@ async def test_paid_background_survives_theme_change(
     assert data["artwork_url"] != plugin.html_render.await_args_list[0].args[1]["artwork_url"]
     assert plugin.client.query_page.await_count == plugin.downloader.download_for_send.await_count == 2
     plugin.client.illust_detail.assert_not_awaited()
+
+
+async def test_refresh_rechecks_budget_after_preview(
+    plugin, store, event_factory, monkeypatch, image_index
+):
+    checked = await sign(store)
+    await store.add_coins(user_id="10001", amount=150 - checked.profile.coins)
+    event = event_factory()
+    entered, resume = asyncio.Event(), asyncio.Event()
+    purchase = store.purchase_background_refresh
+
+    async def pause_before_write(**kwargs):
+        assert kwargs["expected_date_key"] == checked.record.date_key
+        entered.set()
+        await resume.wait()
+        return await purchase(**kwargs)
+
+    monkeypatch.setattr(store, "purchase_background_refresh", pause_before_write)
+    refresh = asyncio.create_task(plugin.services.checkin_shop.refresh_background(event))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        hold = await store.acquire_image_hold(
+            user_id="10001", unit_cost=20, requested_count=4, allow_partial=False
+        )
+    finally:
+        resume.set()
+    assert "当前可用 70" in await refresh
+    assert await store.get_today_record("10001") == checked.record
+    assert await store.get_balance_snapshot("10001") == (150, 80)
+    assert not await image_index.get_used_illust_ids(event_scope(event), feature="checkin")
+    event.send.assert_not_awaited()
+    await store.release_image_hold(user_id="10001", owner=hold.owner)
 
 
 async def test_refresh_encoding_failure_releases_real_claim_without_charge(

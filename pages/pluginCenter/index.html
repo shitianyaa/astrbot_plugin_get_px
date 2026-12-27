@@ -130,7 +130,7 @@
         <div class="view-head">
           <div>
             <h2 id="membersTitle">成员数值</h2>
-            <p>搜索已有签到成员并调整当前资料。历史签到记录、群排行和已生成卡片不会被改写。</p>
+            <p>调整当前资料不会改写签到时金币、历史奖励或群排行。金币不能调到低于该成员的取图预留额。</p>
           </div>
         </div>
 
@@ -310,7 +310,7 @@
 
           <section class="panel data-action">
             <h3>从备份文件恢复</h3>
-            <p>导入 JSON 格式的备份。注意：这会覆盖现有的签到数据。在导入前，系统会自动创建当前数据的回滚备份。</p>
+            <p>导入 JSON 备份会覆盖现有签到数据，系统会先创建回滚备份。有成员正在预留金币取图时，请等结算完成后再导入。</p>
             <label for="importFile" class="sr-only">选择备份文件</label>
             <input id="importFile" name="checkin_backup" type="file" accept="application/json,.json" hidden />
             <button id="selectBackupBtn" class="btn" type="button">选择备份文件</button>
