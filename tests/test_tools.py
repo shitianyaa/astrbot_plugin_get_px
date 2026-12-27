@@ -168,9 +168,14 @@ async def test_context_reports_book_balance_and_affordability_without_reserving(
     assert "预留" in state["guidance"] and "繁忙" in state["guidance"]
     busy = await service.image(tool_context, {})
     assert "正在执行" in busy["message"] and not busy["delivery"]
+    assert busy["effective_count"] == 0 and not busy["retry_allowed"]
+    assert "未发送图片" in busy["guidance"]
+    assert "不要重试" in busy["guidance"] and "代为签到" in busy["guidance"]
     sender.assert_not_awaited()
     assert await store.get_balance_snapshot("10001") == (100, 60)
     await store.release_image_hold(user_id="10001", owner=hold.owner)
+    assert (await service.image(tool_context, {}))["duplicate_call"]
+    sender.assert_not_awaited()
     assert (await service.get_context(tool_context, {}))["affordable_count"] == 5
 
     store.get_balance_snapshot = AsyncMock(side_effect=AssertionError)

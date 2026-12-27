@@ -236,9 +236,10 @@ class PixivSearchService:
         return self._plugin if self._plugin is not None else self._delivery_adapter
 
     def has_active_paid_user(self, user_id: str) -> bool:
-        return user_id in self._active_searches.values() or self.billing.has_active_user(
-            user_id, self.wallet
-        )
+        if user_id in self._active_searches.values():
+            return True
+        checker = getattr(self.wallet, "has_active_image_hold", None)
+        return callable(checker) and bool(checker(user_id))
 
     async def close(self) -> None:
         self._closed = True

@@ -42,16 +42,10 @@ class WalletHoldResultProtocol(Protocol):
     message: str
 
 
-class WalletProtocol(Protocol):
-    async def find_profile(self, user_id: str) -> WalletProfileProtocol | None: ...
-
-    async def spend_coins(
-        self, *, user_id: str, cost: int
-    ) -> WalletSpendResultProtocol: ...
-
-
 @runtime_checkable
-class ReservableWallet(Protocol):
+class WalletProtocol(Protocol):
+    """收费取图必须支持整笔预留、按实际费用结算和释放。"""
+
     async def acquire_image_hold(
         self, *, user_id: str, unit_cost: int, requested_count: int, allow_partial: bool
     ) -> WalletHoldResultProtocol: ...
@@ -101,7 +95,6 @@ class ChargeSession:
     rejection_reason: str = ""
     _wallet: WalletProtocol | None = None
     _owner: str = ""
-    _fallback_users: set[str] | None = None
     _billable_keys: set[str] = field(default_factory=set)
     _finish_task: asyncio.Task[SettlementOutcome] | None = field(default=None, init=False)
 
@@ -131,16 +124,11 @@ class ChargeSession:
         try:
             if not count:
                 return SettlementOutcome()
-            if self._owner and isinstance(wallet, ReservableWallet):
-                result = await wallet.settle_image_hold(
-                    user_id=self.user_id, owner=self._owner, actual_cost=cost
-                )
-                # Store 已在扣款事务退出后释放，异常路径再按令牌兜底。
-                self._owner = ""
-            elif self._fallback_users is not None:
-                result = await wallet.spend_coins(user_id=self.user_id, cost=cost)
-            else:
-                raise RuntimeError("收费会话缺少预留令牌")
+            result = await wallet.settle_image_hold(
+                user_id=self.user_id, owner=self._owner, actual_cost=cost
+            )
+            # Store 已在扣款事务退出后释放，异常路径再按令牌兜底。
+            self._owner = ""
             if not result.success:
                 return SettlementOutcome(
                     status="failed", sent_count=count, cost=cost,
@@ -164,36 +152,17 @@ class ChargeSession:
                 message="金币结算状态暂时无法确认",
             )
         finally:
-            if self._owner and isinstance(wallet, ReservableWallet):
+            if self._owner:
                 try:
                     await wallet.release_image_hold(user_id=self.user_id, owner=self._owner)
                 except Exception as exc:
                     logger.warning(
                         f"{LOG_PREFIX} 释放取图金币预留失败: error_type={type(exc).__name__}"
                     )
-            if self._fallback_users is not None:
-                self._fallback_users.discard(self.user_id)
 
 
 class CoinBillingService:
     """统一管理取图金币预检、单活保护与预留会话。"""
-
-    def __init__(self) -> None:
-        self._fallback_active_users: set[str] = set()
-
-    def has_active_user(
-        self, user_id: str, wallet: WalletProtocol | None = None
-    ) -> bool:
-        clean = str(user_id or "")
-        if not clean:
-            return False
-        if clean in self._fallback_active_users:
-            return True
-        if wallet is not None:
-            checker = getattr(wallet, "has_active_image_hold", None)
-            if callable(checker):
-                return bool(checker(clean))
-        return False
 
     async def begin_image_charge(
         self,
@@ -218,70 +187,38 @@ class CoinBillingService:
             )
 
         wallet = charge.wallet
-        if not user_id.strip() or wallet is None or requested_count < 1:
+        if not user_id.strip() or requested_count < 1 or not isinstance(wallet, WalletProtocol):
             return reject("发图计费服务暂不可用，本次未执行。", "billing_unavailable")
 
+        async def discard(hold: WalletHoldResultProtocol) -> None:
+            if hold.owner:
+                await wallet.release_image_hold(user_id=user_id, owner=hold.owner)
+
         try:
-            if isinstance(wallet, ReservableWallet):
-                async def discard(hold: WalletHoldResultProtocol) -> None:
-                    if hold.owner:
-                        await wallet.release_image_hold(user_id=user_id, owner=hold.owner)
-
-                hold = await finish_on_cancel(
-                    wallet.acquire_image_hold(
-                        user_id=user_id,
-                        unit_cost=charge.unit_cost,
-                        requested_count=requested_count,
-                        allow_partial=allow_partial,
-                    ),
-                    discard=discard,
+            hold = await finish_on_cancel(
+                wallet.acquire_image_hold(
+                    user_id=user_id,
+                    unit_cost=charge.unit_cost,
+                    requested_count=requested_count,
+                    allow_partial=allow_partial,
+                ),
+                discard=discard,
+            )
+            if hold.status == "busy":
+                raise QueryError("busy", hold.message)
+            if hold.status != "acquired":
+                return reject(
+                    hold.message or "无法预留取图金币，本次未执行。",
+                    hold.status or "hold_rejected",
                 )
-                if hold.status == "busy":
-                    raise QueryError("busy", hold.message)
-                if hold.status != "acquired":
-                    return reject(
-                        hold.message or "无法预留取图金币，本次未执行。",
-                        hold.status or "hold_rejected",
-                    )
-                if not hold.owner or not 0 < hold.reserved_count <= requested_count:
-                    await discard(hold)
-                    return reject("取图预留结果无效，本次未执行。", "invalid_hold")
-                return ChargeSession(
-                    True, user_id, charge.unit_cost, hold.reserved_count,
-                    balance_limited=hold.reserved_count < requested_count,
-                    _wallet=wallet, _owner=hold.owner,
-                )
-
-            # 仅兼容独立装配时只实现查档和扣款的轻量钱包。残缺的预留协议不能降级。
-            if any(hasattr(wallet, name) for name in (
-                "acquire_image_hold", "settle_image_hold", "release_image_hold"
-            )) or not callable(getattr(wallet, "spend_coins", None)):
-                return reject("发图计费服务暂不可用，本次未执行。", "billing_unavailable")
-            if user_id in self._fallback_active_users:
-                raise QueryError("busy", "当前已有一笔收费取图正在执行，请稍后另发消息再试。")
-            self._fallback_active_users.add(user_id)
-            accepted = False
-            try:
-                profile = await wallet.find_profile(user_id)
-                balance = profile.coins if profile else 0
-                effective = min(requested_count, balance // charge.unit_cost)
-                if not allow_partial and effective < requested_count:
-                    needed = charge.unit_cost * requested_count
-                    return reject(
-                        f"金币不足，需要 {needed}，当前只有 {balance}。",
-                        "insufficient",
-                    )
-                if effective <= 0:
-                    return reject("现在的金币不够取图，签到后再来吧。", "insufficient")
-                accepted = True
-                return ChargeSession(
-                    True, user_id, charge.unit_cost, effective,
-                    balance_limited=effective < requested_count,
-                    _wallet=wallet, _fallback_users=self._fallback_active_users,
-                )
-            finally:
-                if not accepted:
-                    self._fallback_active_users.discard(user_id)
+            if not hold.owner or not 0 < hold.reserved_count <= requested_count:
+                await discard(hold)
+                return reject("取图预留结果无效，本次未执行。", "invalid_hold")
+            return ChargeSession(
+                True, user_id, charge.unit_cost, hold.reserved_count,
+                balance_limited=hold.reserved_count < requested_count,
+                _wallet=wallet, _owner=hold.owner,
+            )
         except QueryError:
             raise
         except Exception as exc:

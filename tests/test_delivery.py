@@ -281,42 +281,31 @@ async def test_concurrent_session_finish_shares_result_and_charges_unique_pages(
     assert await store.get_balance_snapshot("u") == (40, 0)
 
 
-async def test_minimal_wallet_is_busy_during_read_and_fails_closed():
-    entered, resume = asyncio.Event(), asyncio.Event()
-    profile = SimpleNamespace(coins=25)
-
-    async def read(user):
-        entered.set()
-        await resume.wait()
-        return profile
-
+@pytest.mark.parametrize("wallet_kind", ["legacy", "missing_release"])
+async def test_paid_search_requires_reservable_wallet(
+    wallet_kind, plugin, service, store, tool_context, sender
+):
     wallet = SimpleNamespace(
-        find_profile=read,
-        spend_coins=AsyncMock(return_value=SimpleNamespace(success=False, message="拒绝扣款")),
+        find_profile=AsyncMock(return_value=SimpleNamespace(coins=100)),
+        spend_coins=AsyncMock(),
     )
-    billing = CoinBillingService()
+    if wallet_kind == "missing_release":
+        wallet.acquire_image_hold = store.acquire_image_hold
+        wallet.settle_image_hold = store.settle_image_hold
+        wallet.get_balance_snapshot = store.get_balance_snapshot
+    plugin.checkin_store = wallet
+    plugin.wire_services()
 
-    async def begin():
-        return await billing.begin_image_charge(
-            ImageCharge(20, wallet), user_id="u", requested_count=2, allow_partial=True
-        )
-
-    task = asyncio.create_task(begin())
-    try:
-        await asyncio.wait_for(entered.wait(), 3)
-        with pytest.raises(QueryError) as busy:
-            await begin()
-        assert busy.value.code == "busy"
-    finally:
-        resume.set()
-    session = await task
-    assert session.effective_count == 1 and session.balance_limited
-    session.mark_delivery(DeliveryStatus.CONFIRMED, ["1"])
-    assert (await session.finish()).status == "failed"
-    wallet.spend_coins.assert_awaited_once_with(user_id="u", cost=20)
-    wallet.find_profile = AsyncMock(side_effect=OSError("offline"))
-    assert not (await begin()).allowed
-    assert not billing.has_active_user("u")
+    with pytest.raises(ValueError, match="余额服务暂不可用"):
+        await service.get_context(tool_context, {})
+    result = await service.image(tool_context, {})
+    assert result["effective_count"] == 0 and not result["retry_allowed"]
+    assert "计费服务暂不可用" in result["message"]
+    assert await store.get_balance_snapshot("10001") == (100, 0)
+    wallet.find_profile.assert_not_awaited()
+    wallet.spend_coins.assert_not_awaited()
+    plugin.client.query_page.assert_not_awaited()
+    sender.assert_not_awaited()
 
 
 def session_for(response):
